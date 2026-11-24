@@ -17,6 +17,8 @@
 
 | `2026-11-r2` 增補 | 2026-11-21 | 只新增、不改既有結果（流程版本不升）：新目標 `first_crossing`／`future_high_offset`／`future_low_offset`（百分比）、labeling_rule `class_index`、Label `params.gaps`／`cross_session` 與排除原因 `label_gap`／`label_cross_session`／`label_start_outside`；分支 `role: "mask"` 與 `training_meta.sample_sets`；特徵 `candle_parts`／`price_position`；評估多 `brier`、`log_loss`；`upstream_policy.save_oof` 與逐筆結果 `dataset=upstream_oof`；模型 `gru`／`cnn_lstm`／`transformer`。見「新目標、特徵、模型（2026-11-21）」 |
 
+| `2026-11-r2` 增補 | 2026-11-25 | 只新增、不改既有結果：新目標 `future_high_bar`／`future_low_bar`（區間最高／最低在第幾根，`class_index`、`n_classes`＝H）；既有目標（例如 `simple_return`）可選 `params.gaps: "exclude"` 做缺格／跨時段排除（不帶時行為不變）；非 v2 圖帶 `params.gaps`／`cross_session` 改為 400（以前會被忽略）。見「目標（Label）」 |
+
 M2～M7 以同一個流程版本 `2026-11-r2` 交付（一次遷移、一次部署）。**MCP 端請以這張表判斷要同步哪些欄位**；欄位的即時定義仍以 `GET /api/model/registry/*` 與實際回應為準。
 
 ### 認證（2026-11-16 起，寫入端點必須帶）
@@ -895,6 +897,8 @@ Phase 2 仍用 `POST /train` + `phase: 2` + `parent_job_id`（v2 母任務會繼
 | `first_crossing` | `class_index` | 以 T 收完時算出的一組固定上下界，看 T+1～T+H 每根**收盤**第一次**嚴格**越線的一側與根數（收盤 > 上界＝上穿、< 下界＝下穿；恰好等於不算越線）。類別：`0～H-1`＝上穿第 1～H 根、`H～2H-1`＝下穿第 1～H 根、`2H`＝期限內未越界；`n_classes` 必須是 `2H+1`（H=4 → 9 類） | `class` |
 | `future_high_offset` | `identity` | `100 × (max(High[T+1..T+H]) / Close[T] − 1)`，不含 T，保留正負號 | `percent` |
 | `future_low_offset` | `identity` | `100 × (min(Low[T+1..T+H]) / Close[T] − 1)`，不含 T，保留正負號 | `percent` |
+| `future_high_bar`（2026-11-25） | `class_index` | T+1～T+H 各根 High 的最大值在第幾根，不含 T，並列取最早。類別 `0～H-1`＝第 1～H 根；`n_classes` 必須是 H | `class` |
+| `future_low_bar`（2026-11-25） | `class_index` | T+1～T+H 各根 Low 的最小值在第幾根，不含 T，並列取最早。類別 `0～H-1`＝第 1～H 根；`n_classes` 必須是 H | `class` |
 
 **上下界（`params.bounds`）**：上下界各是一個 TA-Lib 指標的某個輸出，只用 ≤ T 的資料、每個 T 算一次，後續 H 根都和這組界線比較。首版：同週期收盤的 BBANDS（20 根、SMA、上下 2 倍標準差）。特徵 `price_position` 用同一格式，兩邊送同一份就是同一來源：
 
@@ -903,9 +907,11 @@ Phase 2 仍用 `POST /train` + `phase: 2` + `parent_job_id`（v2 母任務會繼
  "lower": {"name": "BBANDS", "timeperiod": 20, "nbdevup": 2.0, "nbdevdn": 2.0, "matype": 0, "output": "lowerband"}}
 ```
 
-**類別名稱與機率欄序**：`result[node].output_specs.default.classes`＝`["up_1", …, "up_H", "down_1", …, "down_H", "none"]`（位置＝類別索引）。`output_mode: "probability"` 時 `columns`＝2H+1，逐筆結果的 `proba` 陣列欄序同 `classes`。
+**類別名稱與機率欄序**：`result[node].output_specs.default.classes`＝`["up_1", …, "up_H", "down_1", …, "down_H", "none"]`（位置＝類別索引）。`output_mode: "probability"` 時 `columns`＝2H+1，逐筆結果的 `proba` 陣列欄序同 `classes`。`future_high_bar`／`future_low_bar` 的 `classes`＝`["bar_1", …, "bar_H"]`。
 
-**答案排除**（三個新目標都只能用在 `mode: "v2"`；既有目標不做這些檢查，行為不變）：
+**逐筆時間**（`GET /jobs/{id}/records`）：`y_true`＝類別索引（根序 −1）；`sample_ts`／`decision_available_ts`＝T 的起點／收完時間；`target_ts`／`target_available_ts`＝T+H 的起點／收完時間——根序類目標不論極值落在第幾根，一律等 T+H 收完才成熟。
+
+**答案排除**（新目標都只能用在 `mode: "v2"`，預設 `gaps: "exclude"`；既有目標預設不做這些檢查，行為不變，可在 v2 圖帶 `params.gaps: "exclude"` 開啟）：
 
 | 原因代碼 | 條件 |
 |---|---|
@@ -915,7 +921,8 @@ Phase 2 仍用 `POST /train` + `phase: 2` + `parent_job_id`（v2 母任務會繼
 | `label_unavailable`／`label_unmatured` | T+H 超出資料尾端（真值尚未成熟；holdout 記 `label_unmatured`，照常預測、不評估） |
 
 - 優先序：`label_gap` > `label_cross_session` > `label_start_outside`；尾端未成熟的列一律記 `label_unavailable`／`label_unmatured`，不會被記成前三種。上下界在暖機期是 NaN，那些列記 `label_unavailable`。
-- `params.gaps`：`exclude`（新目標預設）／`ignore`（不做 `label_gap`、`label_cross_session`，起點條件照做）。
+- `params.gaps`：`exclude`（新目標預設）／`ignore`（不做 `label_gap`、`label_cross_session`，起點條件照做；既有目標預設）。`params.gaps`、`params.cross_session` 只能用在 `mode: "v2"` 的圖，非 v2 圖帶了回 400。
+- H1 例：`simple_return` H=1 帶 `gaps: "exclude"`＝只收「同一時段且 T、T+1 嚴格相鄰」的答案；持平（報酬 = 0）在 `fixed_threshold` 二分類記 0。帶 `gaps` 是另一組 Label 設定、另一個樣本框架，不影響未帶的舊設定與歷史結果。
 - **日線例外**：日線每根各自一個時段，H 根＝資料中接下來的 H 個交易日；不檢查時間格與跨時段，缺一整天偵測不到。
 - 各原因的筆數在 `result[node].training_meta.frame.counts.excluded_reasons`，逐點在 `GET /frames/{id}/points`、`GET /jobs/{id}/records`。
 

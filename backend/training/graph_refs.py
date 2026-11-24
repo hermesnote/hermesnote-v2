@@ -128,6 +128,9 @@ def _outcome_issues(nid: str, node: dict, outcome: str, is_v2: bool) -> list[str
             out.append(f"Label 節點 {nid}：{outcome} 在 horizon={params.get('horizon', 1)} 時有 {k} 類，"
                        f"params.n_classes 必須是 {k}，收到 {params.get('n_classes')!r}")
     gaps = params.get("gaps")
+    for p in ("gaps", "cross_session"):
+        if p in params and not is_v2:
+            out.append(f"Label 節點 {nid}：params.{p} 只能用在 mode=v2 的圖（缺格檢查需要 K 棒時間），非 v2 圖不會套用")
     if gaps is not None and gaps not in GAP_POLICIES:
         out.append(f"Label 節點 {nid}：params.gaps 必須是 {list(GAP_POLICIES)} 之一，收到 {gaps!r}")
     cs = params.get("cross_session")

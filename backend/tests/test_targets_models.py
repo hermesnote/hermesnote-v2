@@ -527,5 +527,134 @@ class DotConfigTests(unittest.TestCase):
         self.assertEqual(enc.conv[0].padding, "same")
 
 
+def bar_label(i="l", tf="tx_5m", h=5, outcome="future_high_bar", **params):
+    return {"id": i, "type": "label", "timeframe": tf, "outcome": outcome, "labeling_rule": "class_index",
+            "params": {"horizon": h, "n_classes": h, **params}}
+
+
+def ret_label(i="l", tf="tx_5m", **params):
+    return {"id": i, "type": "label", "timeframe": tf, "outcome": "simple_return", "labeling_rule": "fixed_threshold",
+            "params": {"horizon": 1, "n_classes": 2, **params}}
+
+
+class ExtremeBarTests(unittest.TestCase):
+    """2026-11-25 future_high_bar／future_low_bar：T+1～T+H 最高／最低在第幾根（0～H-1，並列取最早）。"""
+
+    def test_acceptance_example(self):
+        hi = [100, 102, 105, 104, 105, 103.0]  # 第 0 列是 T
+        lo = [100, 99, 98, 98, 97, 97.0]
+        df = pd.DataFrame({"open": hi, "high": hi, "low": lo, "close": hi, "volume": [1.0] * 6})
+        rh, vl = compute_outcome("future_high_bar", df, {"horizon": 5})
+        rl, _ = compute_outcome("future_low_bar", df, {"horizon": 5})
+        self.assertEqual((rh[0], rl[0], vl), (1.0, 3.0, 1))  # 高點第 2 根、低點第 4 根
+        self.assertTrue(np.isnan(rh[1:]).all() and np.isnan(rl[1:]).all())
+
+    def test_matches_reference(self):
+        df = pd.DataFrame(MK["tx_5m"][["open", "high", "low", "close", "volume"]])
+        rh, _ = compute_outcome("future_high_bar", df, {"horizon": 5})
+        rl, _ = compute_outcome("future_low_bar", df, {"horizon": 5})
+        h, l = df["high"].to_numpy(), df["low"].to_numpy()
+        for t in range(len(df) - 5):
+            self.assertEqual(rh[t], int(np.argmax(h[t + 1:t + 6])))
+            self.assertEqual(rl[t], int(np.argmin(l[t + 1:t + 6])))
+        self.assertTrue(np.isnan(rh[-5:]).all())
+
+    def test_gap_cross_session_tail_and_maturity(self):
+        dfs = {k: v.copy() for k, v in MK.items()}
+        df5 = dfs["tx_5m"]
+        drop = 200  # 中途缺一根：T＝195～199 的答案記 label_gap，不往後補根
+        dfs["tx_5m"] = df5.drop(index=drop).reset_index(drop=True)
+        for outcome in ("future_high_bar", "future_low_bar"):
+            g = spec(feat("f"), bar_label(outcome=outcome), mdl("m", ["f"], "xgboost"))
+            ctx = ev.Ctx(g, dfs)
+            r = ctx.label_reasons("l")
+            y, task, h = ctx.labels("l")
+            T = ctx.tfs["tx_5m"]
+            pos = [int(np.searchsorted(T.index.values, np.datetime64(t)))
+                   for t in df5["bar_start_ts"].iloc[drop - 5:drop].to_numpy()]
+            self.assertEqual([r[i] for i in pos], ["label_gap"] * 5)
+            self.assertTrue(np.isnan(y[pos]).all())
+            self.assertEqual(int((r == "label_gap").sum()), 5)
+            self.assertGreater(int((r == "label_cross_session").sum()), 0)
+            self.assertTrue(np.isnan(y[-5:]).all() and all(v is None for v in r[-5:]))  # 尾端未成熟另記
+            ok = ~np.isnan(y)
+            self.assertEqual((task, h, set(np.unique(y[ok]).astype(int)) <= set(range(5))), ("classification", 5, True))
+            _, frame, _ = ev.run_train_v2(g, dfs, phase=1)
+            rows = ev.Rows(T, frame, y, h)
+            i = int(np.nonzero(ok)[0][0])
+            self.assertEqual(rows.le[i], T.available[i + 5])  # 成熟時間＝T+H 收完
+            self.assertEqual(rows.target_ts[i], T.index.values[i + 5])
+
+    def test_validation_and_classes(self):
+        from training.output_specs import class_names
+
+        lab = bar_label()
+        self.assertEqual(class_names(lab), [f"bar_{k}" for k in range(1, 6)])
+        validate_graph_spec(spec(feat("f"), lab, mdl("m", ["f"], "xgboost")))
+        for bad_lab, mode, msg in ((bar_label(n_classes=6), "v2", "n_classes 必須是 5"),
+                                   (bar_label(), None, "mode=v2")):
+            g = spec(feat("f"), bad_lab, mdl("m", ["f"], "xgboost"))
+            g["mode"] = mode
+            with self.assertRaises(GraphValidationError) as cm:
+                validate_graph_spec(g)
+            self.assertIn(msg, "；".join(getattr(cm.exception, "issues", [str(cm.exception)])))
+
+    def test_trains(self):
+        g = spec(feat("f"), bar_label(outcome="future_low_bar"), mdl("m", ["f"], "xgboost"))
+        r, _, _ = ev.run_train_v2(g, MK, phase=1)
+        self.assertEqual(r["m"]["output_specs"]["default"]["classes"], [f"bar_{k}" for k in range(1, 6)])
+
+
+class SimpleReturnGapTests(unittest.TestCase):
+    """2026-11-25 H1 選配：simple_return 帶 params.gaps="exclude" 才做缺格／跨時段排除；沒帶時行為不變。"""
+
+    def test_flat_is_zero(self):
+        dfs = {k: v.copy() for k, v in MK.items()}
+        d = dfs["tx_5m"]
+        d.loc[51, "close"] = d.loc[50, "close"]
+        g = spec(feat("f"), ret_label(gaps="exclude"), mdl("m", ["f"], "xgboost"))
+        ctx = ev.Ctx(g, dfs)
+        y, _, _ = ctx.labels("l")
+        i = int(np.searchsorted(ctx.tfs["tx_5m"].index.values, np.datetime64(d.loc[50, "bar_start_ts"])))
+        self.assertIsNone(ctx.label_reasons("l")[i])
+        self.assertEqual(y[i], 0.0)
+
+    def test_gap_cross_session_tail(self):
+        dfs = {k: v.copy() for k, v in MK.items()}
+        df5 = dfs["tx_5m"]
+        drop = 200
+        dfs["tx_5m"] = df5.drop(index=drop).reset_index(drop=True)
+        g = spec(feat("f"), ret_label(gaps="exclude"), mdl("m", ["f"], "xgboost"))
+        _, frame, _ = ev.run_train_v2(g, dfs, phase=1)
+        i = int(np.nonzero(frame.ts == np.datetime64(df5["bar_start_ts"].iloc[drop - 1]))[0][0])
+        self.assertEqual(frame.reason[i], "label_gap")
+        self.assertEqual(_reasons(frame, "label_gap"), 1)
+        n_days = len(set(pd.to_datetime(frame.ts).date))
+        self.assertGreaterEqual(_reasons(frame, "label_cross_session"), n_days - 1)  # 每天最後一根
+        self.assertGreater(_reasons(frame, "label_unavailable"), 0)
+
+    def test_default_unchanged(self):
+        g = spec(feat("f"), ret_label(), mdl("m", ["f"], "xgboost"))
+        ctx = ev.Ctx(g, MK)
+        self.assertIsNone(ctx.label_reasons("l"))
+        y, _, _ = ctx.labels("l")
+        c = ctx.tfs["tx_5m"].ohlcv["close"].to_numpy()
+        ref = ((c[1:] - c[:-1]) / c[:-1] * 100 > 0).astype(float)
+        np.testing.assert_array_equal(y[:-1], ref)
+        _, f0, _ = ev.run_train_v2(g, MK, phase=1)
+        self.assertEqual(set(f0.counts()["excluded_reasons"]) - {"label_unavailable", "boundary"}, set())
+        g2 = spec(feat("f"), ret_label(gaps="exclude"), mdl("m", ["f"], "xgboost"))
+        _, f1, _ = ev.run_train_v2(g2, MK, phase=1)
+        self.assertNotEqual(f0.hash, f1.hash)  # 帶 gaps 是另一個框架，不覆蓋舊的
+
+    def test_non_v2_rejects_gaps(self):
+        for p in ({"gaps": "exclude"}, {"cross_session": True}):
+            g = spec(feat("f"), ret_label(**p), mdl("m", ["f"], "xgboost"))
+            g["mode"] = None
+            with self.assertRaises(GraphValidationError) as cm:
+                validate_graph_spec(g)
+            self.assertIn("只能用在 mode=v2", "；".join(getattr(cm.exception, "issues", [str(cm.exception)])))
+
+
 if __name__ == "__main__":
     unittest.main()

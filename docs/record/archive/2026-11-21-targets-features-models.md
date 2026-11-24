@@ -86,3 +86,9 @@ Dot 的評估請求（首次越界、區間高低點、價格位置／K 棒形�
 - 測試：`HoldoutCountTests` 2 項；全部 334 項通過（skipped 15）；harness ALL MATCH；前端 tsc 通過。
 - 部署（Hermes 同意，commit `94b8ae1`）：部署前 pending／running 0 筆；容器內改動檔 md5 與本機相同；線上 GET /jobs/{id}：97f106eb、11efbc24 皆 n_unmatured 5、n_excluded 65、分項 gap 40／cross_session 20／unmatured 5（backfilled）；job-summaries 200。
 - MCP 唯讀驗收通過（同日）：兩筆 best／last 共 10,288 筆逐筆紀錄，計數、分項、backfilled、說明文字、指標皆正確；/evaluations 舊值保留 65，依約以 GET /jobs/{id} 判讀。
+
+## 2026-11-25：H5 極值根序、H1 缺格選配（Dot 規格，未部署）
+- 新目標 `future_high_bar`／`future_low_bar`（`training/registry/outcomes.py`）：T+1～T+H 各根 High 最大／Low 最小所在根序，不含 T、並列取最早；`class_index`、`n_classes`＝H，classes＝bar_1～bar_H，`y_true` 0～H−1；gap_check、v2_only，缺格／跨時段／尾端未成熟沿用既有規則；`target_available_ts`＝T+H 收完。
+- H1：既有 `simple_return` 在 v2 圖帶 `params.gaps:"exclude"` 即做缺格／跨時段排除，引擎不改；不帶時行為不變。`graph_refs._outcome_issues` 新增：非 v2 圖帶 `params.gaps`／`cross_session` 回 400（以前默默忽略）。
+- 測試：`ExtremeBarTests` 5 項（驗收例高點第 2 根／低點第 4 根、對照參考、中途缺棒 5 筆 label_gap 不補根、跨時段、尾端、成熟時間＝T+H、送出檢查、訓練與 classes）、`SimpleReturnGapTests` 4 項（持平＝0、缺格／跨時段／尾端、未帶 gaps 時 y 與排除不變且帶 gaps 框架雜湊不同、非 v2 拒絕）；全部 343 項通過（skipped 15）；harness ALL MATCH。
+- 正式框架唯讀核對（load_v2＋build_main_frame，quotes 只 SELECT，不寫 DB）2024-03 tx_1m 24,137 點：H1 gaps=exclude → label_gap 88、label_cross_session 42、label_unavailable 1（粗篩 130 筆＝這 130 筆）；未帶 gaps 只有 label_unavailable 1；持平且納入 3,498 筆 y 全為 0。H5 high_bar／low_bar 與現行 future_high_offset 排除相同：gap 400、cross_session 210、unavailable 5；類別分布 high bar_1～5＝8325／3543／3199／3337／5118、low＝8958／3583／3113／3194／4674。

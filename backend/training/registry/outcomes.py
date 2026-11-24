@@ -158,6 +158,38 @@ def future_low_offset(df, params: dict) -> tuple[np.ndarray, int]:
     return raw, len(close) - h
 
 
+# ── 2026-11-25：區間最高／最低出現在第幾根（Dot 規格） ──────────────────────────
+def bar_index_classes(params: dict) -> list[str]:
+    return [f"bar_{k}" for k in range(1, _horizon(params) + 1)]
+
+
+def _extreme_bar(df, params: dict, col: str, pick) -> tuple[np.ndarray, int]:
+    h = _horizon(params)
+    block = _future_block(df[col].to_numpy(dtype=float), h)
+    n = len(block)
+    raw = np.full(n, np.nan)
+    m = max(n - h, 0)
+    if m:
+        raw[:m] = pick(block[:m], axis=1)  # argmax／argmin 並列時回第一個＝最早那根
+    return raw, n - h
+
+
+@register("future_high_bar", unit="class", gap_check=True, v2_only=True, classes=bar_index_classes)
+def future_high_bar(df, params: dict) -> tuple[np.ndarray, int]:
+    """區間最高出現在第幾根（類別）：T+1～T+H 各根 High 的最大值所在根序，不含 T，並列取最早。
+    類別索引 0～H-1＝第 1～H 根（classes＝bar_1～bar_H；labeling_rule 用 class_index、n_classes＝H）。
+    T+H 收完才成熟；缺格／跨時段照 gap_check 排除（中途缺棒不往後補根）。params: horizon。"""
+    return _extreme_bar(df, params, "high", np.argmax)
+
+
+@register("future_low_bar", unit="class", gap_check=True, v2_only=True, classes=bar_index_classes)
+def future_low_bar(df, params: dict) -> tuple[np.ndarray, int]:
+    """區間最低出現在第幾根（類別）：T+1～T+H 各根 Low 的最小值所在根序，不含 T，並列取最早。
+    類別索引 0～H-1＝第 1～H 根（classes＝bar_1～bar_H；labeling_rule 用 class_index、n_classes＝H）。
+    T+H 收完才成熟；缺格／跨時段照 gap_check 排除（中途缺棒不往後補根）。params: horizon。"""
+    return _extreme_bar(df, params, "low", np.argmin)
+
+
 def list_available() -> list[dict]:
     """給 GET /api/model/registry/outcomes 用，Swagger 自動文件化，Agent/MCP 查詢用。"""
     return [
