@@ -17,7 +17,7 @@
 
 | `2026-11-r2` 增補 | 2026-11-21 | 只新增、不改既有結果（流程版本不升）：新目標 `first_crossing`／`future_high_offset`／`future_low_offset`（百分比）、labeling_rule `class_index`、Label `params.gaps`／`cross_session` 與排除原因 `label_gap`／`label_cross_session`／`label_start_outside`；分支 `role: "mask"` 與 `training_meta.sample_sets`；特徵 `candle_parts`／`price_position`；評估多 `brier`、`log_loss`；`upstream_policy.save_oof` 與逐筆結果 `dataset=upstream_oof`；模型 `gru`／`cnn_lstm`／`transformer`。見「新目標、特徵、模型（2026-11-21）」 |
 
-| `2026-11-r2` 增補 | 2026-11-25 | 只新增、不改既有結果：新目標 `future_high_bar`／`future_low_bar`（區間最高／最低在第幾根，`class_index`、`n_classes`＝H）；既有目標（例如 `simple_return`）可選 `params.gaps: "exclude"` 做缺格／跨時段排除（不帶時行為不變）；非 v2 圖帶 `params.gaps`／`cross_session` 改為 400（以前會被忽略）。見「目標（Label）」 |
+| `2026-11-r2` 增補 | 2026-11-25 | 只新增、不改既有結果：新目標 `future_high_bar`／`future_low_bar`（區間最高／最低在第幾根，`class_index`、`n_classes`＝H）；既有目標（例如 `simple_return`）可選 `params.gaps: "exclude"` 做缺格／跨時段排除（不帶時行為不變）；非 v2 圖帶 `params.gaps`／`cross_session` 改為 400（以前會被忽略）。見「目標（Label）」。**文件更正**：`POST /train` 不接受 `mode`／`settings`（根層這兩欄會被忽略，不是 400），新建 v2 任務只能走實驗層，見「兩種用法」與實驗層最小範例；節點層的 v2 欄位（`warmup`、`transform`、`branches`、`upstream_policy`、`normalization`）在舊格式圖照舊 400 |
 
 M2～M7 以同一個流程版本 `2026-11-r2` 交付（一次遷移、一次部署）。**MCP 端請以這張表判斷要同步哪些欄位**；欄位的即時定義仍以 `GET /api/model/registry/*` 與實際回應為準。
 
@@ -776,10 +776,10 @@ cm = pick(r, "default", "best")["metrics"]["confusion_matrix"]["values"]
 
 | 用法 | 入口 | 適合 |
 |---|---|---|
-| 直接送 v2 圖 | `POST /api/model/train`，`graph_spec` 加 `"mode": "v2"` | 單次實驗、MCP 直接提交。樣本框架在任務內建立（不保存時間點，雜湊記在結果） |
-| 實驗層 | `POST /api/model/experiments` → `.../arms` → `.../arms/{arm}/run` | 多組別公平比較：共同樣本框架（保存、可版本化）、模型種子清單、階段門檻、配對比較、holdout 使用紀錄 |
+| 實驗層（**新建 v2 任務的唯一入口**） | `POST /api/model/experiments` → `.../arms` → `.../arms/{arm}/run` | v2 圖由後端組成（`mode`、`settings` 來自實驗）；共同樣本框架（保存、可版本化）、模型種子清單、階段門檻、配對比較、holdout 使用紀錄 |
+| ~~直接送 v2 圖~~（2026-11-25 更正：**不支援**） | `POST /api/model/train` | 這支的請求格式只有 `start`、`end`、`nodes`、`phase`、`parent_job_id`；根層的 `mode`／`settings` 會被忽略，圖一律當舊格式驗證與執行——v2 專用目標（`first_crossing`、`future_*_offset`、`future_*_bar`）與 `params.gaps`／`cross_session` 會 400，其他圖會以舊格式執行 |
 
-Phase 2 仍用 `POST /train` + `phase: 2` + `parent_job_id`（v2 母任務會繼承 `mode`／`settings`，只把切分改成 chronological）；Phase 3 仍用 `POST /infer` + `phase: 3`。
+實驗內的 Phase 2／3 用 `.../arms/{arm}/run` `{"phase": 2|3}`。`POST /train` + `phase: 2` + `parent_job_id` 對 v2 母任務也能用（母任務的 `graph_spec` 已含 `mode`／`settings`，只把切分改成 chronological）；`POST /infer` 可對 v2 任務推論。下方「v2 圖格式」是後端組成、存在任務 `graph_spec` 裡的格式（`GET /jobs/{id}` 看得到），不是 `POST /train` 的請求格式。
 
 ### v2 圖格式
 
@@ -866,6 +866,32 @@ Phase 2 仍用 `POST /train` + `phase: 2` + `parent_job_id`（v2 母任務會繼
 | `GET /experiments/{id}/holdout_usage` | holdout 使用紀錄（inference／evaluation／comparison） |
 
 **確認人來自驗證身分**：`gate_check.override.confirmed_by` 是後端依金鑰名稱或登入 email 記錄的身分（`key:…`／`admin:…`）；請求裡送的 `confirmed_by` 只存成 `note_confirmed_by` 備註，不當身分。認證上線前建立的放行紀錄沒有 `note_confirmed_by`，其 `confirmed_by` 是未驗證的文字。
+
+**最小範例（H5 高點根序，2026-11-25）**：實驗的答案定義放 `settings.label`，後端注入成 id＝`"label"` 的 Label 節點；組別 `nodes` 只放 Feature／Model（不要放 id 為 `label` 的節點，有也會被忽略），最終模型 `"label": "label"`；機率輸出設在 Model 節點 `output_mode: "probability"`（`proba` 欄序＝`classes`＝`bar_1…bar_H`）。
+
+```json
+POST /api/model/experiments
+{"name": "H5 high bar", "settings": {
+  "start": "2024-01-01", "end": "2024-03-01", "holdout": {"start": "2024-03-01", "end": "2024-04-01"},
+  "label": {"timeframe": "tx_1m", "outcome": "future_high_bar", "labeling_rule": "class_index",
+            "params": {"horizon": 5, "n_classes": 5}},
+  "split_seed": 42, "val_ratio": 0.2}}
+
+POST /api/model/experiments/{experiment_id}/arms
+{"name": "ohlcv-xgb", "model_seeds": [42], "nodes": [
+  {"id": "f", "type": "feature", "key": "ohlcv", "timeframe": "tx_1m"},
+  {"id": "m", "type": "model", "key": "xgboost", "inputs": ["f"], "label": "label", "window": 1,
+   "output_mode": "probability",
+   "params": {"n_estimators": 200, "max_depth": 4, "learning_rate": 0.05, "early_stopping": {"patience": 20}, "seed": 42}}]}
+
+POST /api/model/experiments/{experiment_id}/arms/{arm_id}/run
+{"phase": 1}
+```
+
+- 低點：`outcome` 換 `future_low_bar`。H1：`settings.label`＝`{"timeframe": "tx_1m", "outcome": "simple_return", "labeling_rule": "fixed_threshold", "params": {"horizon": 1, "n_classes": 2, "threshold_pct": 0, "gaps": "exclude"}}`。
+- 一個實驗只有一個 `settings.label`（最終答案）。其他 Label 可放在組別 `nodes` 給上游模型用（id 不能是 `label`）。
+- 建立實驗與組別時就會驗證（不合法回 400、不建立），兩者都會寫入實驗表；沒有不寫入的試送端點。
+- 什麼時候看得到：樣本框架時間點（`GET /frames/{id}/points`：ts、決策時刻、`target_ts`、`target_available_ts`、狀態、原因）與 `training_meta.frame.counts.excluded_reasons` 在 Phase 1 任務開始訓練時寫入；逐筆 `y_true`（根序）在任務完成後的 `GET /jobs/{id}/records`（Phase 1／2 只有驗證集 `dataset=val`）；holdout 期間的根序、`label_unmatured` 與排除數要 Phase 3 任務（會記 holdout 使用紀錄）。
 
 `run` 回應：`{"jobs": [{"job_id", "model_seed", "phase", "parent_job_id"?, "gate_check"?}], "frame": {...}}`。`gate_check`：`{"configured", "passed", "status": "passed|overridden|not_configured", "conditions": [{metric, op, value, weights, head, actual, ok, reason}], "override"?: {reason, confirmed_by, note_confirmed_by, at}}`。
 
