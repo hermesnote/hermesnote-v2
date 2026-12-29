@@ -77,3 +77,9 @@ XGBoost 內建的 gamma 目標要求標籤大於 0，不接受 Y=0；要正值�
 ## 主要檔案
 
 新增 `training/clock.py`、`forecast_scores.py`、`forecast_spec.py`、`content_hash.py`、`replay.py`、`representation.py`、`registry/clock_features.py`；其餘為疊加修改（框架、引擎、逐筆紀錄、worker、`registry/lstm.py`、`routers/model_experiments.py`）。
+
+## 部署（2026-12-30）
+
+- 已部署：commit `da6c6f3` 與其後的匯入修正。容器內程式與本機雜湊一致；`/registry/v2` 列出 `clock-1`；未帶金鑰的寫入回 401。
+- 訓練容器內以合成資料在記憶體重算 T01、T03、T07 與表徵重建，結果與本機相同。沒有建立任務、沒有資料庫遷移。
+- 尚未驗證：真實台指期資料上的執行時間、記憶體與筆數（規格不啟動正式實驗）。
