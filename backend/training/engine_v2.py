@@ -22,6 +22,7 @@ import pandas as pd
 
 from training import alignment as al
 from training import cascade as cc
+from training import clock
 from training import frame as fr
 from training import v2_inputs as vi
 from training.graph_refs import input_refs
@@ -48,6 +49,8 @@ class Ctx:
         self.alignment = al.resolve_alignment(self.settings)
         self.eps = vi.epsilon_of(graph_spec)
         self.tfs = {tf: al.TfData(tf, df, al.delay_sec(self.alignment, tf)) for tf, df in dfs.items()}
+        for T in self.tfs.values():
+            T.clock_cfg = self.settings.get("clock")
         if consume_dfs:
             # TfData 已複製需要的欄位（時間、價量、時段），原始 DataFrame（含逐列文字欄位）之後不再使用：
             # 清空呼叫端的 dict 讓它可以被釋放（worker 用；讀取報告在此之前已算完）。2026-11-18 OOM 修正
@@ -55,6 +58,7 @@ class Ctx:
         self._feat: dict = {}
         self._labels: dict = {}
         self.label_excl: dict = {}
+        self._clock: dict = {}
         self.warnings: list = []
         # 特徵快取的釋放（2026-11-18 A3／A4）：每個特徵記住還有幾次引用（所有 Model Node 的所有分支）尚未組裝，
         # 最後一次引用取用後就從快取移除（組裝結果 base 有自己的一份）。feature_computations 記每個特徵實際計算
@@ -89,6 +93,15 @@ class Ctx:
             params = ln.get("params") or {}
             rule = ln.get("labeling_rule", "fixed_threshold")
             validate_combination(ln["outcome"], rule)
+            if clock.is_clock(ln):
+                cl = self.clock_label(lid)
+                raw, excl = cl.raw(ln["outcome"])
+                y, task_type, _ = apply_labeling_rule(rule, raw, len(raw), params)
+                y = np.asarray(y, dtype=float)
+                y[np.isnan(raw)] = np.nan  # fixed_threshold 會把 NaN 判成「不漲」
+                self.label_excl[lid] = excl
+                self._labels[lid] = (y, task_type, int(params["horizon"]))
+                return self._labels[lid]
             raw, vl = compute_outcome(ln["outcome"], d.ohlcv, params)
             y, task_type, _ = apply_labeling_rule(rule, raw, vl, params)
             y = np.asarray(y, dtype=float)
@@ -99,6 +112,15 @@ class Ctx:
                 self.label_excl[lid] = excl
             self._labels[lid] = (y, task_type, h)
         return self._labels[lid]
+
+    def clock_label(self, lid: str):
+        """時鐘期距的答案（clock.ClockLabel）；舊的按根數標籤回 None。"""
+        ln = self.nodes[lid]
+        if not clock.is_clock(ln):
+            return None
+        if lid not in self._clock:
+            self._clock[lid] = clock.label_for(self.tfs[ln["timeframe"]], ln)
+        return self._clock[lid]
 
     def label_reasons(self, lid: str):
         """這個 Label 每列的答案排除原因（見 label_exclusions；沒有要檢查時是 None）。"""
@@ -179,8 +201,11 @@ def final_node(ctx: Ctx) -> str:
 
 def frame_definition_extra(ctx: Ctx, label_node: dict) -> dict:
     tf = label_node["timeframe"]
-    return {"label": label_signature(label_node), "pipeline_version": PIPELINE_VERSION,
-            "decision_delay": al.delay_report(ctx.alignment, [tf])[tf]}
+    out = {"label": label_signature(label_node), "pipeline_version": PIPELINE_VERSION,
+           "decision_delay": al.delay_report(ctx.alignment, [tf])[tf]}
+    if clock.is_clock(label_node):  # 只有新模式多這一段；舊框架的定義與雜湊不變
+        out["clock"] = {"rules_version": clock.RULES_VERSION, "settings": ctx.settings.get("clock") or {}}
+    return out
 
 
 def build_main_frame(ctx: Ctx, *, phase, split_strategy: str, start, end) -> fr.Frame:
@@ -191,7 +216,8 @@ def build_main_frame(ctx: Ctx, *, phase, split_strategy: str, start, end) -> fr.
     return fr.build_frame(ctx.tfs[ln["timeframe"]], y, h, start, end, phase=phase, split_strategy=split_strategy,
                           val_ratio=float(s.get("val_ratio", ctx.nodes[fid].get("val_ratio", 0.2))),
                           split_seed=int(s.get("split_seed", 42)), definition_extra=frame_definition_extra(ctx, ln),
-                          label_reasons=ctx.label_reasons(ln["id"]))
+                          label_reasons=ctx.label_reasons(ln["id"]), target=ctx.clock_label(ln["id"]),
+                          validation_start=s.get("validation_start"))
 
 
 def frame_for(ctx: Ctx, nid: str, main: fr.Frame, main_nid: str, start, end) -> fr.Frame:
@@ -201,13 +227,14 @@ def frame_for(ctx: Ctx, nid: str, main: fr.Frame, main_nid: str, start, end) -> 
         return main
     y, _tt, h = ctx.labels(ln["id"])
     return fr.derive_frame(main, ctx.tfs[ln["timeframe"]], y, h, start, end,
-                           definition_extra=frame_definition_extra(ctx, ln), label_reasons=ctx.label_reasons(ln["id"]))
+                           definition_extra=frame_definition_extra(ctx, ln), label_reasons=ctx.label_reasons(ln["id"]),
+                           target=ctx.clock_label(ln["id"]), validation_start=ctx.settings.get("validation_start"))
 
 
 class Rows:
     """一個模型節點在自己決策時間框架「每一列」上的框架狀態、答案時間。"""
 
-    def __init__(self, T: "al.TfData", frame: fr.Frame, y: np.ndarray, h: int):
+    def __init__(self, T: "al.TfData", frame: fr.Frame, y: np.ndarray, h: int, clock_label=None):
         n = len(T)
         self.n = n
         self.pos = np.searchsorted(T.index.values, frame.ts)
@@ -222,6 +249,10 @@ class Rows:
         t = np.where(ok, tgt, 0)
         self.target_ts = np.where(ok, T.index.values[t], NAT)
         self.le = np.where(ok & ~np.isnan(y), T.available[t], NAT)
+        self.clock = clock_label
+        if clock_label is not None:
+            self.target_ts = np.where(clock_label.eligible, clock_label.target_ts, NAT)
+            self.le = np.where(~np.isnan(y), clock_label.target_avail, NAT)
         self.y = y
         self.tau = T.available
         self.ts = T.index.values
@@ -242,7 +273,9 @@ def _window_span(T: "al.TfData", w: int) -> np.timedelta64:
     return _q(T.available[w - 1:] - T.index.values[:len(T) - w + 1])
 
 
-def _label_span(T: "al.TfData", h: int) -> np.timedelta64:
+def _label_span(T: "al.TfData", h: int, clock_label=None) -> np.timedelta64:
+    if clock_label is not None:
+        return np.timedelta64(int(h) * 60 * 10 ** 9, "ns")
     if len(T) <= h:
         return np.timedelta64(0, "ns")
     return _q(T.available[h:] - T.available[:-h])
@@ -383,7 +416,7 @@ class Trainer:
         label_node = ctx.nodes[node["label"]]
         y, task_type, h = ctx.labels(label_node["id"])
         T = ctx.tfs[label_node["timeframe"]]
-        rows = Rows(T, frame, y, h)
+        rows = Rows(T, frame, y, h, ctx.clock_label(label_node["id"]))
         n_classes = int((label_node.get("params") or {}).get("n_classes", 2)) if task_type == "classification" else None
         specs = describe_outputs(node["key"], node, label_node, task_type)
         dual = _dual(specs)
@@ -491,7 +524,8 @@ class Trainer:
         T = ctx.tfs[vi.decision_tf(node, ctx.nodes)]
         valid_rows = np.nonzero(asm.reason == None)[0]  # noqa: E711
         d_span = max(_node_span(ctx, c) + _label_span(ctx.tfs[vi.decision_tf(ctx.nodes[c], ctx.nodes)],
-                                                      ctx.labels(ctx.nodes[c]["label"])[2]) for c in consumers)
+                                                      ctx.labels(ctx.nodes[c]["label"])[2],
+                                                      ctx.clock_label(ctx.nodes[c]["label"])) for c in consumers)
         purge = cc.auto_purge(d_span, _node_span(ctx, nid), policy["extra_purge_sec"])
         plan = cc.fold_plan(policy, predict_rows=valid_rows, train_rows=tr, ws=asm.window_start, tau=rows.tau,
                             le=rows.le, purge=purge)
@@ -591,10 +625,13 @@ class Trainer:
                             "n_from_previous_session": int((back > 0).sum()),
                             "max_sessions_back": int(back.max()) if len(back) else None,
                             "max_age_sec": float(np.nanmax(age)) if len(age) and not np.all(np.isnan(age)) else None,
-                            "median_age_sec": float(np.nanmedian(age)) if len(age) and not np.all(np.isnan(age)) else None}
+                            "median_age_sec": float(np.nanmedian(age)) if len(age) and not np.all(np.isnan(age)) else None,
+                            **window_coverage(m, mask)}
         return out
 
     def _val_records(self, nid, node, asm, rows: Rows, va, res, task_type, dual, frame) -> dict:
+        if rows.clock is not None and frame.definition.get("split_strategy") == "chronological":
+            va = np.sort(np.r_[va, self._unscored_origins(rows, asm, frame.definition.get("validation_start"))]).astype(np.int64)
         out = {"dataset": "val", "points": va, "rows": rows, "asm": asm, "frame_hash": frame.hash, "by_weights": {}}
         nz = vi.apply_normalization(asm, res["preprocessing_state"])
         out["by_weights"]["best"] = self.predict(res, asm, nz, va, task_type, dual)
@@ -604,6 +641,18 @@ class Trainer:
         skipped = np.nonzero((rows.status == "val") & (asm.reason != None))[0]  # noqa: E711
         out["skipped"] = skipped
         return out
+
+    @staticmethod
+    def _unscored_origins(rows: Rows, asm, validation_start=None) -> np.ndarray:
+        """驗證區間內「發報條件成立、但答案事後無法評分或待結算」的起點：照樣發報並保存（included=false＋原因），
+        發不發報不受將來有沒有成交影響。只影響逐筆紀錄，不進訓練、選模與指標。"""
+        val = np.nonzero(rows.status == "val")[0]
+        if len(val) == 0:
+            return val
+        begin = (np.arange(rows.n) >= val[0] if validation_start is None
+                 else rows.clock.origin_end >= np.datetime64(pd.Timestamp(validation_start), "ns"))
+        return np.nonzero((rows.status == "excluded") & rows.clock.eligible & begin & np.isnan(rows.y)
+                          & (asm.reason == None))[0]  # noqa: E711
 
     @staticmethod
     def _train_upstream_records(asm, rows: Rows, tr) -> dict:
@@ -641,9 +690,10 @@ def run_infer_v2(graph_spec: dict, artifacts: dict, dfs: dict, start, end, *, we
     ln = ctx.nodes[ctx.nodes[fid]["label"]]
     y, task_type, h = ctx.labels(ln["id"])
     frame = fr.build_frame(ctx.tfs[ln["timeframe"]], y, h, start, end, phase=3, split_strategy="holdout", val_ratio=0,
-                           split_seed=0, definition_extra=frame_definition_extra(ctx, ln), label_reasons=ctx.label_reasons(ln["id"]))
+                           split_seed=0, definition_extra=frame_definition_extra(ctx, ln), label_reasons=ctx.label_reasons(ln["id"]),
+                           target=ctx.clock_label(ln["id"]))
     series: dict = {}
-    out: dict = {"frame": frame, "node_id": fid, "task_type": task_type}
+    out: dict = {"frame": frame, "node_id": fid, "task_type": task_type, "ctx": ctx}
     for nid in ctx.models:
         node = ctx.nodes[nid]
         art = artifacts[nid]
@@ -670,8 +720,8 @@ def run_infer_v2(graph_spec: dict, artifacts: dict, dfs: dict, start, end, *, we
                 full[ok] = arr
                 series[(nid, name)] = {"available": T.available, "values": full, "fold": fold}
             continue
-        rows = Rows(T, frame, y, h)
-        pts = rows.pos
+        rows = Rows(T, frame, y, h, ctx.clock_label(ln["id"]))
+        pts = rows.pos if rows.clock is None else rows.pos[frame.status == "holdout"]
         valid = asm.reason[pts] == None  # noqa: E711
         use = pts[valid]
         out.update({"rows": rows, "asm": asm, "points": use, "skipped": pts[~valid], "dual": dual,
@@ -686,8 +736,29 @@ def run_infer_v2(graph_spec: dict, artifacts: dict, dfs: dict, start, end, *, we
     return out
 
 
-def branch_meta_json(asm, r: int) -> str:
-    d = {}
+def window_coverage(m: dict, mask) -> dict:
+    """分支窗格實際涵蓋的時間與跨盤／跨約筆數（按列取窗的回報，不影響計算）。"""
+    if "span_min" not in m:
+        return {}
+    span = m["span_min"][mask]
+    cc_ = m["cross_contract"]
+    return {"window_span_min": {"median": float(np.nanmedian(span)), "max": float(np.nanmax(span))} if len(span) else None,
+            "n_cross_session": int(m["cross_session"][mask].sum()),
+            "n_cross_contract": None if cc_ is None else int(cc_[mask].sum())}
+
+
+def clock_trace(asm, rows, r: int) -> dict:
+    """時鐘期距的逐筆追溯：起訖、契約、兩個目標的旗標與原因，加上每個分支窗格的實際涵蓋。"""
+    d = rows.clock.trace(r)
+    d["windows"] = {b["id"]: {"span_min": None if np.isnan(m["span_min"][r]) else float(m["span_min"][r]),
+                              "cross_session": bool(m["cross_session"][r]),
+                              "cross_contract": None if m["cross_contract"] is None else bool(m["cross_contract"][r])}
+                    for b in asm.branches for m in [asm.branch_meta[b["id"]]]}
+    return d
+
+
+def branch_meta_json(asm, r: int, rows=None) -> str:
+    d = {} if rows is None or rows.clock is None else {"_clock": clock_trace(asm, rows, r)}
     for b in asm.branches:
         m = asm.branch_meta[b["id"]]
         back = int(m["sessions_back"][r])

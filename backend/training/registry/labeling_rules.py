@@ -20,6 +20,7 @@ ILLEGAL_COMBINATIONS: dict[str, dict[str, str]] = {
         "fixed_threshold": "future_price 是價格的絕對值域，不能直接套百分比門檻分類，"
         "改用 identity（回歸）或先換 outcome 成 simple_return/log_return",
     },
+    "realized_variance": {"fixed_threshold": "realized_variance 是變異數（bp²），labeling_rule 請用 identity（回歸）"},
 }
 
 

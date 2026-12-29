@@ -115,9 +115,11 @@ def _outcome_issues(nid: str, node: dict, outcome: str, is_v2: bool) -> list[str
     """2026-11-21 新目標的專屬檢查：只能用在 v2 圖、上下界設定、類別數、缺格設定。"""
     from training.registry import bounds, outcomes
 
+    from training import clock
+
     meta = outcomes.OUTCOME_META.get(outcome, {})
     params = node.get("params") or {}
-    out = []
+    out = clock.label_issues(nid, node, is_v2)
     if meta.get("v2_only") and not is_v2:
         out.append(f"Label 節點 {nid}：outcome {outcome!r} 只能用在 mode=v2 的圖（缺格檢查需要 K 棒時間）")
     if outcome == "first_crossing":
@@ -277,6 +279,7 @@ def validate_graph_spec(graph_spec: dict) -> None:
         else:
             issues.extend(cross_timeframe_issues(nodes, edges))
             issues.extend(_legacy_v2_field_issues(nodes, graph_spec))
+            issues.extend(_legacy_clock_feature_issues(nodes))
     if issues:
         raise GraphValidationError(issues)
 
@@ -316,6 +319,13 @@ def cross_timeframe_issues(nodes: dict, edges: dict) -> list[str]:
     return issues
 
 
+def _legacy_clock_feature_issues(nodes: dict) -> list[str]:
+    from training.registry.clock_features import KEYS
+
+    return [f"Feature 節點 {nid}：{n.get('key')} 只能用在 mode=v2 的圖（需要契約、盤別與時段表）"
+            for nid, n in nodes.items() if n.get("type") == "feature" and n.get("key") in KEYS]
+
+
 _V2_NODE_FIELDS = {"feature": ("warmup", "transform"), "model": ("branches", "upstream_policy", "normalization")}
 
 
@@ -329,6 +339,38 @@ def _legacy_v2_field_issues(nodes: dict, graph_spec: dict) -> list[str]:
             if f in n:
                 out.append(f"節點 {nid}：{f} 只在 mode=\"v2\" 的圖有效；要使用請在 graph_spec 加上 \"mode\": \"v2\"")
     return out
+
+
+def _validation_start_issues(v, graph_spec: dict) -> list[str]:
+    """settings.validation_start（台北時間，指定驗證開始時刻 V）：只影響 chronological 切分。"""
+    if v is None:
+        return []
+    import pandas as pd
+
+    try:
+        t = pd.Timestamp(v)
+        if not isinstance(v, str) or t.tzinfo is not None or pd.isna(t):
+            raise ValueError
+    except Exception:  # noqa: BLE001
+        return [f"settings.validation_start 必須是不帶時區的時間字串（台北時間，例如 2023-01-03T08:45），收到 {v!r}"]
+    try:
+        inside = pd.Timestamp(graph_spec["start"]) < t < pd.Timestamp(graph_spec["end"])
+    except Exception:  # noqa: BLE001 — 期間本身的問題由別處回報
+        return []
+    # 推論（Phase 3）會把快照的期間換成測試期間，那時不套用 V；提交時才檢查範圍
+    return [] if inside else [f"settings.validation_start={v} 必須落在期間 {graph_spec['start']}～{graph_spec['end']} 之內"]
+
+
+def forecast_scoring_issues(s) -> list[str]:
+    """settings.scoring：{"variance_floor": 正數}。預設沒有下界；預報 ≤ 0 時明講無法計分，不改值。"""
+    if s is None:
+        return []
+    if not isinstance(s, dict) or set(s) - {"variance_floor"}:
+        return ["settings.scoring 只接受 {\"variance_floor\": 正數}"]
+    f = s.get("variance_floor")
+    if f is not None and (not _finite_number(f) or f <= 0):
+        return ["settings.scoring.variance_floor 必須是正數或不給"]
+    return []
 
 
 def v2_issues(graph_spec: dict, nodes: dict) -> list[str]:
@@ -355,6 +397,11 @@ def v2_issues(graph_spec: dict, nodes: dict) -> list[str]:
     if not _finite_number(wr) or not 0 <= wr <= 1:
         out.append("settings.exclusion_warn_ratio 必須在 0～1")
     out += al.alignment_issues(al.resolve_alignment(settings))
+    from training import clock
+
+    out += clock.settings_issues(settings.get("clock"))
+    out += _validation_start_issues(settings.get("validation_start"), graph_spec)
+    out += forecast_scoring_issues(settings.get("scoring"))
     if out:
         return out
     for nid, n in nodes.items():

@@ -62,6 +62,7 @@ async def fetch_ohlcv_rows(symbol: str, timeframe: str, start: date, end: date) 
 # 3. 讀取報告（排除筆數與日期、rule_version／session 分布、缺格數）放在 DataFrame.attrs["read_report"]，
 #    由 worker 寫進任務紀錄。統計在 SQL 端算，不把字串欄位撈進記憶體（1m 十幾年份兩三百萬列）。
 OPTIONAL_COLUMNS = ("bar_end_ts", "bar_start_ts", "session", "trading_day", "rule_version")
+EXTRA_COLUMNS = ("contract_month", "trades")
 EXCLUDED_SESSIONS = ("other",)
 _INTRADAY_MINUTES = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "60m": 60}
 _DUP_DETAIL_LIMIT = 20
@@ -82,7 +83,8 @@ def duplicate_details(values, label: str) -> list[str]:
 
 
 async def fetch_ohlcv_dataframe(symbol: str, timeframe: str, start: date, end: date, *, lookback_bars: int = 0,
-                                load_from: date | None = None, with_session: bool = False) -> "pd.DataFrame":
+                                load_from: date | None = None, with_session: bool = False,
+                                extra_columns: tuple = ()) -> "pd.DataFrame":
     """跟 fetch_ohlcv_rows 撈同一份資料，但給訓練 worker 用——不繞「asyncpg Record → 兩百多萬個
     Python dict → pandas.DataFrame(list of dict)」這條路。1m 級時間框架（十幾年份、兩百多萬列）
     這樣繞，light 是慢，重則整個 process 被系統 OOM killer 砍掉（2026-09-11 實測復現：本機同一組
@@ -97,6 +99,7 @@ async def fetch_ohlcv_dataframe(symbol: str, timeframe: str, start: date, end: d
       lookback_bars  往 start 之前多載入幾根（暖機＋窗格；以實際 K 棒數計，排除 other 之後）
       load_from      至少從這天開始載入（固定錨點轉換需要）
       with_session   一併回傳 session、trading_day（交易時段曆、沿用前一時段判定用）
+      extra_columns  另外多讀的欄位（限 EXTRA_COLUMNS：contract_month、trades；時鐘期距與盤內特徵用），表沒有就報錯
     舊格式的圖不傳這些參數，行為與之前完全相同。
     """
     import pandas as pd
@@ -112,7 +115,7 @@ async def fetch_ohlcv_dataframe(symbol: str, timeframe: str, start: date, end: d
         present = {r["column_name"] for r in await conn.fetch(
             "SELECT column_name FROM information_schema.columns "
             "WHERE table_schema = $1 AND table_name = $2 AND column_name = ANY($3::text[])",
-            schema, name, list(OPTIONAL_COLUMNS),
+            schema, name, list(OPTIONAL_COLUMNS) + list(EXTRA_COLUMNS),
         )}
         has_session = "session" in present
         has_start = "bar_start_ts" in present
@@ -122,6 +125,11 @@ async def fetch_ohlcv_dataframe(symbol: str, timeframe: str, start: date, end: d
             c for c in ("bar_end_ts", "bar_start_ts") if c in present]
         if with_session:
             cols += [c for c in ("session", "trading_day") if c in present]
+        if extra_columns:
+            missing = [c for c in extra_columns if c not in EXTRA_COLUMNS or c not in present]
+            if missing:
+                raise QuoteIntegrityError(f"{table} 沒有欄位 {missing}，不能用時鐘期距或盤內特徵")
+            cols += list(extra_columns)
         period_start = start
         lookback = None
         if lookback_bars or load_from:

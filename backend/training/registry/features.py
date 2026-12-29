@@ -156,6 +156,9 @@ def quant_saved_strategy(df, params: dict) -> np.ndarray:
     return np.stack(columns, axis=1)
 
 
+from training.registry import clock_features  # noqa: E402,F401 — 盤內時鐘特徵在那裡登記（只能用在 v2 的一分 K 圖）
+
+
 def list_available() -> list[dict]:
     """給 GET /api/model/registry/features 用，Swagger 自動文件化，Agent/MCP 查詢用。"""
     return [{"key": k, "description": (fn.__doc__ or "").strip()} for k, fn in FEATURE_REGISTRY.items()]

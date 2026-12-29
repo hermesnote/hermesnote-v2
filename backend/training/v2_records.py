@@ -11,7 +11,7 @@ import json
 import numpy as np
 import pandas as pd
 
-from training.engine_v2 import branch_meta_json, sample_set, upstream_json
+from training.engine_v2 import branch_meta_json, clock_trace, sample_set, upstream_json
 from training.evaluation_records import SPLIT_LABEL, _report_to_metrics
 from training.holdout_eval import evaluate_outputs
 
@@ -37,6 +37,11 @@ def _pred_cols(out: dict, i: int):
     return float(out["pred"][i]), None
 
 
+def last_trace(asm, r: int, rows):
+    """last 權重那一列照舊不重複寫分支資訊；時鐘期距只補追溯欄位，單獨讀 last 也對得回來。"""
+    return None if rows.clock is None else json.dumps({"_clock": clock_trace(asm, rows, r)}, ensure_ascii=False)
+
+
 def prediction_rows(entry: dict, *, job_id, node_id: str, dataset: str, phase=None, model_seed=None,
                     experiment_id=None, arm_id=None):
     rows, asm = entry["rows"], entry["asm"]
@@ -50,13 +55,16 @@ def prediction_rows(entry: dict, *, job_id, node_id: str, dataset: str, phase=No
         for i, r in enumerate(pts):
             fr_reason = rows.frame_reason[r]
             included = dataset != "holdout" or fr_reason is None
+            if rows.clock is not None:  # 時鐘期距：驗證區間裡無法評分的起點也有預報，但不納入評估
+                included = fr_reason is None
             y_pred, proba = _pred_cols(out, i)
             yield (*common, w, model_seed, *base(r), _f(rows.y[r]), y_pred, proba, bool(included),
                    None if included else fr_reason,
-                   branch_meta_json(asm, r) if w == "best" else None, upstream_json(asm, r) if w == "best" else None)
+                   branch_meta_json(asm, r, rows) if w == "best" else last_trace(asm, r, rows),
+                   upstream_json(asm, r) if w == "best" else None)
     for r in np.asarray(entry.get("skipped", [])):
         yield (*common, None, model_seed, *base(r), _f(rows.y[r]), None, None, False, asm.reason[r],
-               branch_meta_json(asm, r), upstream_json(asm, r))
+               branch_meta_json(asm, r, rows), upstream_json(asm, r))
     for r in np.asarray((entry.get("train_upstream") or {}).get("points", [])):
         yield (job_id, node_id, experiment_id, arm_id, entry.get("frame_hash"), phase, "train", None, model_seed,
                *base(r), _f(rows.y[r]), None, None, False, None, None, upstream_json(asm, r))
@@ -91,7 +99,10 @@ def evaluate_entry(entry: dict, *, task_type: str, model_config: dict, stats: di
     return raw, stats_out
 
 
-EXCLUSION_LABEL = {"label_unmatured": "未成熟", "label_gap": "缺格", "label_cross_session": "跨時段",
+EXCLUSION_LABEL = {"label_contract_changed": "換約", "endpoint_no_trade": "終點無成交", "endpoint_unknown": "終點原因未明",
+                   "endpoint_known_loss": "終點資料遺失", "path_gap_no_trade": "區間無成交", "path_gap_unknown": "區間缺分鐘",
+                   "path_known_loss": "區間資料遺失",
+                   "label_unmatured": "未成熟", "label_gap": "缺格", "label_cross_session": "跨時段",
                    "label_start_outside": "起點在界外", "prediction_not_finite": "預測非有限值"}
 
 

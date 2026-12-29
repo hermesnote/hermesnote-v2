@@ -74,6 +74,10 @@ def memory_type(key: str, params: dict | None) -> str:
     params = params or {}
     if key in ("ohlcv", "raw_price", "raw_volume", "candle_parts"):
         return "none"
+    from training.registry.clock_features import SPECS
+
+    if key in SPECS:  # 盤內時鐘特徵：只看本盤，固定回看
+        return "finite" if SPECS[key]["bars"](params) else "none"
     if key == "price_position":
         # 取上下界兩個指標中「最需要注意」的記憶類型
         from training.registry import bounds as bd
@@ -122,6 +126,12 @@ def suggest(key: str, params: dict | None, epsilon: float = DEFAULT_EPSILON) -> 
     mt = memory_type(key, params)
     if mt == "none":
         return {"memory_type": mt, "base_bars": 0, "needs_researcher": False, "method": "none", "detail": "只用當根資料"}
+    from training.registry.clock_features import SPECS
+
+    if key in SPECS:
+        bars = int(SPECS[key]["bars"](params))
+        return {"memory_type": mt, "base_bars": bars, "needs_researcher": False, "method": "lookback",
+                "detail": f"盤內特徵，固定回看 {bars} 根（只用本盤；盤初不足的列另外標示）"}
     if key == "price_position" and mt != "unknown":
         from training.registry import bounds as bd
 

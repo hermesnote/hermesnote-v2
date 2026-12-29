@@ -117,6 +117,16 @@ class TfData:
         if np.any(np.diff(self.available) < np.timedelta64(0, "s")):
             raise ValueError(f"{tf}：bar_end_ts 不是隨 bar_start_ts 遞增，無法做 as-of 對齊")
         self.session_start, self.session_ord = _sessions(tf, d, order, self.index)
+        # 時鐘期距與盤內特徵才需要（讀取端也只在需要時多讀這些欄位）；沒有就是 None，舊圖行為不變
+        self.contract = self.trades = self.trading_day = self.session = None
+        self.clock_cfg = None  # settings.clock，由 engine_v2.Ctx 填入
+        if "contract_month" in d.columns:
+            self.contract = np.asarray(d["contract_month"])[order]
+            if "trading_day" in d.columns and "session" in d.columns:
+                self.trading_day = pd.to_datetime(np.asarray(d["trading_day"])[order]).values
+                self.session = np.asarray(d["session"]).astype(str)[order]
+        if "trades" in d.columns:
+            self.trades = np.asarray(d["trades"], dtype=float)[order]
 
     def __len__(self):
         return len(self.index)

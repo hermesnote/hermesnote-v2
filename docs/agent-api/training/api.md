@@ -19,6 +19,8 @@
 
 | `2026-11-r2` 增補 | 2026-11-25 | 只新增、不改既有結果：新目標 `future_high_bar`／`future_low_bar`（區間最高／最低在第幾根，`class_index`、`n_classes`＝H）；既有目標（例如 `simple_return`）可選 `params.gaps: "exclude"` 做缺格／跨時段排除（不帶時行為不變）；非 v2 圖帶 `params.gaps`／`cross_session` 改為 400（以前會被忽略）。見「目標（Label）」。**文件更正**：`POST /train` 不接受 `mode`／`settings`（根層這兩欄會被忽略，不是 400），新建 v2 任務只能走實驗層，見「兩種用法」與實驗層最小範例；節點層的 v2 欄位（`warmup`、`transform`、`branches`、`upstream_policy`、`normalization`）在舊格式圖照舊 400 |
 
+| `2026-11-r2` 增補 | 2026-12-30 | 只新增、不改既有結果：`horizon_unit: "minutes"` 時鐘期距、`price_mode`、`realized_variance`、`clock_*` 特徵、正值輸出、`settings.validation_start`／`clock`／`scoring`、`forecast_spec`、`/jobs/{id}/forecasts`、`/jobs/{id}/replay`，見「時鐘期距、變異數與逐筆預報」 |
+
 M2～M7 以同一個流程版本 `2026-11-r2` 交付（一次遷移、一次部署）。**MCP 端請以這張表判斷要同步哪些欄位**；欄位的即時定義仍以 `GET /api/model/registry/*` 與實際回應為準。
 
 ### 認證（2026-11-16 起，寫入端點必須帶）
@@ -1020,6 +1022,55 @@ POST /api/model/experiments/{experiment_id}/arms/{arm_id}/run
 ```
 
 網站：新目標與新模型目前用後台「模型實驗」頁的 JSON 或直接呼叫 API 送出；後台「模型設定」畫布（舊格式圖）的模型選單會列出新模型，但不能選新目標。
+
+## 時鐘期距、變異數與逐筆預報（2026-12-30，TX-V2-20261230 v1.0）
+
+只新增、不改既有結果；全部只能用在 `mode: "v2"`（實驗層）與 `tx_1m`。即時清單見 `GET /registry/v2` 的 `clock`。
+
+### 目標設定（`settings.label`）
+
+```json
+{"timeframe": "tx_1m", "outcome": "realized_variance", "labeling_rule": "identity",
+ "params": {"horizon": 60, "horizon_unit": "minutes", "price_mode": "raw",
+            "origin": {"sessions": ["day", "night"], "start": "09:00", "end": "13:00", "step_min": 1}}}
+```
+
+- 發報點 t＝一分 K 的**結束時刻**（台北時間），T＝t＋`horizon` 分鐘。不帶 `horizon_unit` 就是原本的「往後數 H 根」，行為不變。
+- `outcome`：`log_return`／`simple_return`＋`fixed_threshold`（門檻 0：事件＝P(T)>P(t)，持平為 0；三分類是跌／平／漲）；`future_price`；`realized_variance`＋`identity`（一分鐘對數報酬×10000 的平方和，bp²）。
+- `price_mode`：`raw`（預設）——方向要 t、T 都有成交，變異數要 H＋1 個價格都在；`carry`——沿用同盤同契約最後成交價，沒成交的分鐘報酬為 0。
+- `origin` 選填。同契約、同一盤內才發報；夜盤可跨日曆日；收盤撮合那一刻不算額外一分鐘；到期日日盤到 13:30。
+
+`settings` 選填（不帶＝舊行為）：
+
+| 欄位 | 內容 |
+|---|---|
+| `validation_start` | 指定驗證起點 V。只作用在 Phase 2（時序切分）：訓練樣本的 t、T、答案可用時間都要早於 V，正規化只用這些樣本；驗證從 V 開始。Phase 1 仍是隨機切分 |
+| `clock.known_loss` | `[[起, 迄], …]` 已知資料遺失（一分 K 結束時刻，起不含、迄含）；永遠不補零 |
+| `clock.confirmed_no_trade` | 同格式，已確認無成交 |
+| `clock.unknown_gap` | `no_trade`（預設，只影響 `carry`：把原因未明的缺格當無成交，影響筆數見 `accounting.assumed_no_trade`）或 `exclude` |
+| `clock.issue_delay_sec` | 發報延遲（假設值） |
+| `scoring.variance_floor` | 變異數預報的計分下界。不設時遇到 f ≤ 0 不給 S 分數，只回報筆數 |
+
+原因代碼：不發報 `origin_no_trade`、`origin_outside_session`、`origin_out_of_range`、`target_out_of_session`；無法評分 `label_contract_changed`、`endpoint_no_trade`／`endpoint_unknown`／`endpoint_known_loss`、`path_gap_no_trade`／`path_gap_unknown`、`path_known_loss`；待結算 `label_unmatured`。
+
+### 特徵（`tx_1m`）
+
+`clock_return`（`lags`、`output: ["return","square"]`）、`clock_variance`（`windows`，分鐘）、`clock_session_variance`、`clock_session_minutes`、`raw_trades`。共用參數 `gap: "raw"|"carry"`、`on_insufficient: "exclude"|"flag"`（flag 會多一欄 0／1）。不跨盤、不跨契約。
+
+### 模型：正值輸出（`lstm`／`gru`／`cnn_lstm`／`transformer`，單頭回歸）
+
+`output_transform: "exp"`（f＝c×exp(u)，c＝訓練集目標平均）＋`loss: "mse"|"variance_s"`；監控可選 `val_variance_s`。`target_scaling` 必須是 `none`。設定存在 `model_config.output`。XGBoost 仍是平方誤差，可能輸出 ≤ 0。
+
+### 評估與逐筆輸出
+
+- `evaluations` 多 `binary_brier`、`binary_log_loss`（機率截到 [1e-15, 1−1e-15]；三分類取「漲」）或 `variance_s`（ln f＋Y/f，原始單位）。
+- `result[node].forecast_spec`：整份任務相同的欄位（期距、目標、取價、預報版本、權重雜湊、資料內容雜湊、切分、種子、假設、結算核對 `accounting`、分數）。
+- `GET /jobs/{id}/records` 每列的 `branches._clock`：契約、交易日、盤別、t、T、起訖價、價齡、缺格數、兩個目標各自的旗標與原因、窗格實際涵蓋分鐘與是否跨盤／跨約。
+- `GET /jobs/{id}/forecasts?dataset=&weights=best&cursor=&limit=1000`：把上面兩者合併成一筆完整預報，附 `status`（scored／pending／unscorable／not_forecast）與單筆分數。
+- `GET /jobs/{id}/replay?mode=none|multiplier&weights=best&update_delay_sec=0&multiplier_floor=1e-6&offset=0&limit=1000`：離線重播（只限變異數，不寫回）。倍率＝已更新完成的 Y/f 平均；更新完成時間要早於發報時間。
+- `GET /experiments/{id}/compare` 多 `forecast`：共同起點數、兩邊分數、`truth_mismatch`、`same_data_content`；期距、目標、單位、取價方式不同回 400。
+
+固定表徵（離線、訓練容器內執行）：`python -m training.representation --job … --node … --start … --end … --out rep.npz`，目前只支援 LSTM 單頭。
 
 ## 已知限制（截至這份文件更新時的程式碼狀態）
 

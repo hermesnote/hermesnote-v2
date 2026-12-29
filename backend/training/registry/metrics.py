@@ -84,6 +84,12 @@ register("brier", label="Brier", direction="min", unit="ratio",
          description="機率品質：二元 mean((p₁−y)²)；多分類 mean(Σ_k (p_k−1[y=k])²)（各類加總）")
 register("log_loss", label="Log loss", direction="min", unit="loss_space",
          description="評估用對數損失（labels 固定為全部類別）")
+register("binary_brier", label="Brier（漲）", direction="min", unit="ratio",
+         description="二元事件「漲」的 mean((p−y)²)；三分類取「漲」的機率，與二分類同一個事件")
+register("binary_log_loss", label="Log loss（漲）", direction="min", unit="loss_space",
+         description="二元事件「漲」的對數損失；機率先截到 [1e-15, 1−1e-15]")
+register("variance_s", label="S＝ln f＋Y/f", direction="min", unit="loss_space",
+         description="變異數預報分數（原始單位 bp²，不含 ln Y，不是標準化 QLIKE）；f 必須有限且大於零")
 register("per_class", label="逐類別指標", shape="per_class", unit="ratio",
          description="各類別 precision／recall／f1／support")
 register("class_distribution", label="類別分布", shape="distribution", unit="count", fmt="int",

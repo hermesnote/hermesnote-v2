@@ -34,6 +34,9 @@ def label_metadata(label_node: dict, task_type: str | None = None) -> dict:
         "horizon": int(params.get("horizon", 1)),
         "labeling_rule": label_node.get("labeling_rule", "fixed_threshold"),
         "task_type": task_type,
+        # 時鐘期距才多這兩欄（舊設定的描述不變；沒有 horizon_unit＝按根數）
+        **({"horizon_unit": "minutes", "price_mode": params.get("price_mode", "raw")}
+           if params.get("horizon_unit") == "minutes" else {}),
     }
 
 

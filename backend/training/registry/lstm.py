@@ -18,6 +18,10 @@
   dual 損失 = loss_weights.regression × MSE + loss_weights.direction × BCEWithLogits；
   方向事件標籤 = sign_threshold(原單位目標, direction_rule)；回歸目標可選 target_scaling（train-only fit）。
 
+  正值輸出（output_transform="exp"，單頭回歸、目標不帶負號時）：網路輸出 u，預報 f＝c×exp(u) 必為正，c＝訓練集
+  目標平均；loss="mse" 用 (exp(u)−Y/c)² 的平均，loss="variance_s" 用 S(Y,f)＝ln f＋Y/f（原始單位、接受 Y=0）。
+  沒選 output_transform 時跟以前完全相同。
+
 訓練控制見 training/registry/training_control.py：epochs 跑滿或早停（patience=0 關閉），
 監控指標最好的一輪（best）與最後一輪（last）都保存、都完整評估。
 研究端尚未確認的值（層寬、dense、lr、epochs、seed…）一律必填、沒有預設值。
@@ -44,11 +48,14 @@ TARGET_TRANSFORM = "sign_threshold"
 
 MONITORS_CLS = {"val_loss": "min", "val_accuracy": "max"}
 MONITORS_REG = {"val_loss": "min", "val_rmse": "min", "val_mae": "min"}
+MONITORS_POS = {**MONITORS_REG, "val_variance_s": "min"}
 MONITORS_DUAL = {"val_joint_loss": "min", "val_mse": "min", "val_bce": "min", "val_rmse": "min",
                  "val_mae": "min", "val_dir_acc": "max"}
 
 _DUAL = {"field": "heads", "equals": "dual"}
 _REGRESSION = {"field": "$task_type", "equals": "regression"}
+_SINGLE_REG = {"all": [{"field": "heads", "equals": "single"}, _REGRESSION]}
+_POSITIVE = {"all": [{"field": "heads", "equals": "single"}, _REGRESSION, {"field": "output_transform", "equals": "exp"}]}
 _SINGLE_CLS = {"all": [{"field": "heads", "equals": "single"}, {"field": "$task_type", "equals": "classification"}]}
 
 PARAMS_SCHEMA = [
@@ -78,6 +85,11 @@ PARAMS_SCHEMA = [
     {"name": "target_scaling", "type": "enum", "enum_values": ["none", "standardize"], "default": "none",
      "visible_if": _REGRESSION, "label": "目標縮放",
      "description": "只影響回歸目標在訓練時的尺度（train-only fit）；輸出與 RMSE／MAE 一律原單位"},
+    {"name": "output_transform", "type": "enum", "enum_values": ["none", "exp"], "default": "none",
+     "visible_if": _SINGLE_REG, "label": "輸出變換",
+     "description": "exp＝正值輸出 f＝c×exp(u)（變異數預報用；c＝訓練集目標平均），目標必須不帶負號且 target_scaling=none"},
+    {"name": "loss", "type": "enum", "enum_values": ["mse", "variance_s"], "default": "mse", "visible_if": _POSITIVE,
+     "label": "訓練損失", "description": "只在正值輸出時可選；variance_s＝ln f＋Y/f（接受 Y=0），mse＝均方誤差"},
     {"name": "class_weight", "type": "enum", "enum_values": ["none", "balanced"], "default": "none",
      "visible_if": _SINGLE_CLS, "label": "類別權重", "description": "balanced＝依訓練集類別頻率反比加權"},
     {"name": "shared.dense", "type": "int", "required": True, "min": 1, "label": "共享 Dense 寬度"},
@@ -90,6 +102,7 @@ PARAMS_SCHEMA = [
     *early_stopping_fields({
         "enum_values": list(MONITORS_CLS),
         "enum_cases": [{"when": _DUAL, "values": list(MONITORS_DUAL)},
+                       {"when": _POSITIVE, "values": list(MONITORS_POS)},
                        {"when": _REGRESSION, "values": list(MONITORS_REG)}],
     }),
     {"name": "seed", "type": "int", "required": True, "min": 0, "label": "seed"},
@@ -98,6 +111,11 @@ PARAMS_SCHEMA = [
 
 def _extra_checks(cfg: dict, context: dict) -> list:
     problems = []
+    if cfg.get("output_transform") == "exp":
+        if context.get("signed") is not False and "signed" in context:
+            problems.append("params.output_transform=exp 只能用在不帶負號的目標（例如 realized_variance）")
+        if cfg.get("target_scaling", "none") != "none":
+            problems.append("params.output_transform=exp 時 target_scaling 必須是 none（尺度由訓練集目標平均決定）")
     if cfg.get("heads") == "dual":
         if context.get("task_type") == "classification":
             problems.append("params.heads=dual 需要連續目標：Label 的 labeling_rule 請用 identity")
@@ -147,6 +165,10 @@ def metric_specs(node: dict, label_node: dict, task_type: str) -> dict:
             {"id": "rmse", "metric": "rmse", "head": "default", "train": "rmse", "val": "val_rmse"},
             {"id": "mae", "metric": "mae", "head": "default", "val": "val_mae"},
         ]
+        if params.get("output_transform") == "exp":
+            series[0]["metric"] = "variance_s" if params.get("loss") == "variance_s" else "mse"
+            series.append({"id": "variance_s", "metric": "variance_s", "head": "default", "train": "variance_s",
+                           "val": "val_variance_s"})
         evaluation = {"default": M.REGRESSION_EVAL}
     return M.build_specs(round_unit="epoch", heads=heads, series=series, evaluation=evaluation)
 
@@ -154,7 +176,10 @@ def metric_specs(node: dict, label_node: dict, task_type: str) -> dict:
 def describe(node: dict, label_node: dict, task_type: str) -> dict:
     params = node.get("params") or {}
     if params.get("heads") != "dual":
-        return default_output_specs(node, label_node, task_type)
+        specs = default_output_specs(node, label_node, task_type)
+        if params.get("output_transform") == "exp" and task_type == "regression":
+            specs[DEFAULT_OUTPUT].update(transform="exp", positive=True, description="正值預報 f＝c×exp(u)（單位同 Label 的 outcome）")
+        return specs
     if node.get("output_mode") is not None:
         raise ValueError("heads=dual 不使用 output_mode（回歸值是 default，方向機率用具名輸出 direction_probability 引用）")
     target = label_metadata(label_node, task_type)
@@ -168,7 +193,9 @@ def describe(node: dict, label_node: dict, task_type: str) -> dict:
 def _mode(cfg: dict, task_type: str) -> str:
     if cfg["heads"] == "dual":
         return "dual"
-    return "cls" if task_type == "classification" else "reg"
+    if task_type == "classification":
+        return "cls"
+    return "pos" if cfg.get("output_transform") == "exp" else "reg"
 
 
 def sequence_summary_label(bidirectional: bool, has_attention: bool) -> str:
@@ -327,6 +354,8 @@ def _predictors(model, mode: str, scaling: dict, device: str) -> dict:
         return {"predict": lambda X: predict_proba(X).argmax(axis=1), "predict_proba": predict_proba}
     if mode == "reg":
         return {"predict": lambda X: _forward_batches(model, X, device)[:, 0] * std + mean}
+    if mode == "pos":
+        return {"predict": lambda X: np.exp(_forward_batches(model, X, device)[:, 0]) * std}
 
     def predict_outputs(X):
         reg, logit = _forward_batches(model, X, device)
@@ -356,6 +385,14 @@ def _val_metrics(model, mode: str, X_val, targets: dict, scaling: dict, device: 
         err = pred_s * scaling["std"] + scaling["mean"] - targets["y"]
         return {"loss": float(np.mean((pred_s - targets["y_scaled"]) ** 2)),
                 "rmse": float(np.sqrt(np.mean(err ** 2))), "mae": float(np.mean(np.abs(err)))}
+    if mode == "pos":
+        u = _forward_batches(model, X_val, device)[:, 0]
+        ys = targets["y_scaled"]
+        s = float(np.mean(u + ys * np.exp(-u)) + math.log(scaling["std"]))
+        mse = float(np.mean((np.exp(u) - ys) ** 2))
+        err = (np.exp(u) - ys) * scaling["std"]
+        return {"loss": s if cfg.get("loss") == "variance_s" else mse, "variance_s": s,
+                "rmse": float(np.sqrt(np.mean(err ** 2))), "mae": float(np.mean(np.abs(err)))}
     reg_s, logit = _forward_batches(model, X_val, device)
     w = cfg["loss_weights"]
     mse = float(np.mean((reg_s - targets["y_scaled"]) ** 2))
@@ -370,7 +407,7 @@ def _full_evaluation(mode: str, preds: dict, X_val, targets: dict, train_targets
     if mode == "cls":
         return classification_evaluation(targets["y"], preds["predict"](X_val), y_proba=preds["predict_proba"](X_val),
                                          n_classes=n_classes, y_train=train_targets["y"])
-    if mode == "reg":
+    if mode in ("reg", "pos"):
         return regression_evaluation(targets["y"], preds["predict"](X_val), y_train=train_targets["y"])
     out = preds["predict_outputs"](X_val)
     proba = out["direction_probability"]
@@ -420,6 +457,12 @@ def train_lstm(X_train, y_train, X_val, y_val, cfg: dict, on_epoch, task_type: s
 
     scaling = _scaling(cfg.get("target_scaling", "none"), np.asarray(y_train, dtype=np.float64)) \
         if mode != "cls" else {"method": "none", "mean": 0.0, "std": 1.0}
+    if mode == "pos":
+        y_arr = np.asarray(y_train, dtype=np.float64)
+        if len(y_arr) and y_arr.min() < 0:
+            raise ValueError("output_transform=exp 需要不帶負號的目標")
+        c = float(np.mean(y_arr)) if len(y_arr) else 0.0
+        scaling = {"method": "train_mean", "mean": 0.0, "std": c if c > 0 else 1.0}
     tr_t, va_t = targets_for(y_train), targets_for(y_val)
 
     out_dim = n_classes if mode == "cls" else 1
@@ -443,7 +486,7 @@ def train_lstm(X_train, y_train, X_val, y_val, cfg: dict, on_epoch, task_type: s
     bce_fn = nn.BCEWithLogitsLoss()
 
     es = cfg["early_stopping"]
-    monitors = {"cls": MONITORS_CLS, "reg": MONITORS_REG, "dual": MONITORS_DUAL}[mode]
+    monitors = {"cls": MONITORS_CLS, "reg": MONITORS_REG, "dual": MONITORS_DUAL, "pos": MONITORS_POS}[mode]
     tracker = BestTracker(monitors[es["monitor"]], es["patience"], es.get("min_delta", 0.0))
     best_state, stopped_early, epochs_run = None, False, 0
     n, bs = len(X_train), cfg["batch_size"]
@@ -451,7 +494,7 @@ def train_lstm(X_train, y_train, X_val, y_val, cfg: dict, on_epoch, task_type: s
     for epoch in range(cfg["epochs"]):
         model.train()
         perm = torch.randperm(n, generator=gen)
-        sums = {"loss": 0.0, "hit": 0.0, "se": 0.0, "mse": 0.0, "bce": 0.0}
+        sums = {"loss": 0.0, "hit": 0.0, "se": 0.0, "mse": 0.0, "bce": 0.0, "s": 0.0}
         for i in range(0, n, bs):
             idx = perm[i:i + bs]
             xb = torch.tensor(np.asarray(X_train[idx.numpy()], dtype=np.float32), device=device)
@@ -469,6 +512,14 @@ def train_lstm(X_train, y_train, X_val, y_val, cfg: dict, on_epoch, task_type: s
                 loss = loss_fn_dev(pred, yb)
                 sums["se"] += (((pred.detach() - yb) * scaling["std"]) ** 2).sum().item()
                 shown = float(pred[0].item() * scaling["std"] + scaling["mean"])
+            elif mode == "pos":
+                yb = yt["y_scaled"][idx].to(device)
+                u = out.squeeze(-1)
+                s_obj = (u + yb * torch.exp(-u)).mean()  # S(Y,f) 減掉常數 ln c；梯度相同
+                loss = s_obj if cfg.get("loss") == "variance_s" else loss_fn_dev(torch.exp(u), yb)
+                sums["s"] += s_obj.item() * m
+                sums["se"] += (((torch.exp(u.detach()) - yb) * scaling["std"]) ** 2).sum().item()
+                shown = float(math.exp(u[0].item()) * scaling["std"])
             else:
                 reg, logit = out
                 yb_s, yb_c = yt["y_scaled"][idx].to(device), yt["cls"][idx].to(device)
@@ -497,6 +548,11 @@ def train_lstm(X_train, y_train, X_val, y_val, cfg: dict, on_epoch, task_type: s
             elif mode == "reg":
                 metrics = {"loss": sums["loss"] / n, "val_loss": va["loss"],
                            "rmse": math.sqrt(sums["se"] / n), "val_rmse": va["rmse"], "val_mae": va["mae"]}
+            elif mode == "pos":
+                tr_s = sums["s"] / n + math.log(scaling["std"])
+                metrics = {"loss": tr_s if cfg.get("loss") == "variance_s" else sums["loss"] / n, "val_loss": va["loss"],
+                           "rmse": math.sqrt(sums["se"] / n), "val_rmse": va["rmse"], "val_mae": va["mae"],
+                           "variance_s": tr_s, "val_variance_s": va["variance_s"]}
             else:
                 tr = {"mse": sums["mse"] / n, "bce": sums["bce"] / n, "rmse": math.sqrt(sums["se"] / n),
                       "dir_acc": sums["hit"] / n, "joint_loss": sums["loss"] / n}
@@ -551,6 +607,8 @@ def train_lstm(X_train, y_train, X_val, y_val, cfg: dict, on_epoch, task_type: s
             "attention_meta": attention_meta,
             **({"input_layout": input_layout} if input_layout else {}),
             **({"arch": _arch} if _arch else {}),
+            **({"output": {"transform": "exp", "scale": scaling["std"], "training_loss": cfg.get("loss", "mse"),
+                           "selection_metric": es["monitor"]}} if mode == "pos" else {}),
         },
     }
 

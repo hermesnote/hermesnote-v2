@@ -16,6 +16,7 @@ import numpy as np
 
 from training import alignment as al
 from training.graph_refs import input_refs, normalize_input_ref
+from training.registry import clock_features as cf
 from training.registry import transforms as tr
 from training.registry import warmup as wu
 from training.registry.features import compute_feature
@@ -64,6 +65,10 @@ def feature_warmup(node: dict, epsilon: float) -> dict:
 
 def feature_issues(nid: str, node: dict, epsilon: float) -> list[str]:
     out = []
+    if node.get("key") in cf.KEYS:
+        out = cf.issues(nid, node)
+        if out:
+            return out
     w = node.get("warmup")
     if w is not None and (not isinstance(w, dict) or set(w) - {"bars"}):
         return [f"Feature 節點 {nid}：warmup 只接受 {{\"bars\": 整數}}"]
@@ -83,7 +88,10 @@ def feature_issues(nid: str, node: dict, epsilon: float) -> list[str]:
 
 
 def compute_feature_v2(node: dict, data: "al.TfData", epsilon: float) -> np.ndarray:
-    raw = np.asarray(compute_feature(node["key"], data.ohlcv, node.get("params")), dtype=float)
+    if node["key"] in cf.KEYS:
+        raw = np.asarray(cf.compute(node["key"], data, node.get("params")), dtype=float)
+    else:
+        raw = np.asarray(compute_feature(node["key"], data.ohlcv, node.get("params")), dtype=float)
     raw = raw.reshape(-1, 1) if raw.ndim == 1 else raw.copy()
     w = feature_warmup(node, epsilon)["bars"]
     raw[:w] = np.nan
@@ -287,6 +295,7 @@ class Assembled:
 
 
 _CODES = ("warmup_not_ready", "upstream_unavailable", "stale_branch", "insufficient_history")
+_FEATURE_CODES = ("session_history_insufficient", "feature_gap")  # 只有盤內時鐘特徵會用到
 
 
 def assemble(model_node: dict, nodes: dict, tfs: dict, tau: np.ndarray, feature_cache, upstream_series: dict,
@@ -304,7 +313,7 @@ def assemble(model_node: dict, nodes: dict, tfs: dict, tau: np.ndarray, feature_
     w_max = max(b["window"] for b in res.branches if b["role"] == "input")
     off, layout_b = 0, []
     win_start = np.full(n, np.datetime64("NaT"), dtype="datetime64[ns]")
-    hits = {c: np.zeros(n, dtype=bool) for c in _CODES}
+    hits = {c: np.zeros(n, dtype=bool) for c in _CODES + _FEATURE_CODES}
     for b in res.branches:
         T = tfs[b["timeframe"]]
         cols, row_bad = [], {c: np.zeros(len(T), dtype=bool) for c in _CODES}
@@ -328,6 +337,13 @@ def assemble(model_node: dict, nodes: dict, tfs: dict, tau: np.ndarray, feature_
                     v, present = al.aggregate_subbars(F, vals, T, b["aggregate"][ref.node])
                     row_bad["insufficient_history"] |= ~present
                 nanrow = np.isnan(v).any(axis=1)
+                why = cf.status(src["key"], F, src.get("params")) if src["key"] in cf.KEYS and F is T else None
+                if why is not None:
+                    ready = np.arange(len(T)) >= feature_warmup(src, 0.01)["bars"]
+                    for code, m in zip(_FEATURE_CODES, why):
+                        m = m & nanrow & ready
+                        row_bad[code] = row_bad.get(code, False) | m
+                        nanrow = nanrow & ~m
                 row_bad["warmup_not_ready"] |= nanrow & ~row_bad["stale_branch"] & ~row_bad["insufficient_history"]
             else:
                 s = upstream_series[(ref.node, ref.output)]
@@ -351,7 +367,7 @@ def assemble(model_node: dict, nodes: dict, tfs: dict, tau: np.ndarray, feature_
         lo = e - w + 1
         bad_hist = (e < 0) | (lo < 0)
         lo_c, e_c = np.clip(lo, 0, None), np.clip(e, 0, None)
-        for code in _CODES:
+        for code in _CODES + tuple(c for c in _FEATURE_CODES if c in row_bad):
             cum = np.r_[0, np.cumsum(row_bad[code])]
             hit = (cum[e_c + 1] - cum[lo_c]) > 0
             if code == "stale_branch":
@@ -369,6 +385,10 @@ def assemble(model_node: dict, nodes: dict, tfs: dict, tau: np.ndarray, feature_
             "last_ts": np.where(e >= 0, T.index.values[p], np.datetime64("NaT")),
             "available": np.where(e >= 0, T.available[p], np.datetime64("NaT")),
             "age_sec": st["age_sec"], "sessions_back": st["sessions_back"],
+            # 按列取的窗格實際涵蓋多久、有沒有跨盤／跨約（只回報，不改變取窗規則；契約欄位沒載入時是 None）
+            "span_min": np.where(e >= 0, (T.end[p] - T.index.values[lo_c]) / np.timedelta64(60, "s"), np.nan),
+            "cross_session": (e >= 0) & (T.session_ord[p] != T.session_ord[lo_c]),
+            "cross_contract": None if T.contract is None else (e >= 0) & (T.contract[p] != T.contract[lo_c]),
         }
         ws = np.where(e >= 0, T.index.values[lo_c], np.datetime64("NaT"))
         win_start = np.where(np.isnat(win_start) | (ws < win_start), ws, win_start)
@@ -384,7 +404,7 @@ def assemble(model_node: dict, nodes: dict, tfs: dict, tau: np.ndarray, feature_
             layout_b.append({"id": b["id"], "timeframe": b["timeframe"], "window": w, "encoder": b["encoder"],
                              "cols": [off, off + base.shape[1]]})
             off += base.shape[1]
-    for code in ("insufficient_history", "stale_branch", "upstream_unavailable", "warmup_not_ready"):
+    for code in ("insufficient_history", "stale_branch", "upstream_unavailable", *_FEATURE_CODES, "warmup_not_ready"):
         reason[hits[code] & (reason == None)] = code  # noqa: E711 — 優先序：歷史不足 > 過舊 > 上游 > 暖機
     res.reason = reason
     res.window_start = win_start

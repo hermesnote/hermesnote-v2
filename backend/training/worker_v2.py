@@ -13,8 +13,9 @@ from datetime import date
 
 import numpy as np
 
-from training import job_store
+from training import clock, job_store
 from training import v2_inputs as vi
+from training.content_hash import content_hash
 from training.provenance import data_report
 
 
@@ -26,12 +27,14 @@ async def load_v2(graph_spec: dict, start: date, end: date) -> tuple[dict, dict]
     from services.quotes import fetch_ohlcv_dataframe
 
     req = vi.history_requirements(graph_spec)
+    extra = {"extra_columns": ("contract_month", "trades")} if clock.needs_market_columns(graph_spec) else {}
     dfs = {}
     for tf in sorted(_tfs_needed(graph_spec)):
         symbol, timeframe = tf.split("_", 1)
         anchor = req["anchors"].get(tf)
         dfs[tf] = await fetch_ohlcv_dataframe(symbol, timeframe, start, end, lookback_bars=req["bars"].get(tf, 2),
-                                              load_from=date.fromisoformat(anchor) if anchor else None, with_session=True)
+                                              load_from=date.fromisoformat(anchor) if anchor else None, with_session=True,
+                                              **(extra if timeframe == "1m" else {}))
     return dfs, req
 
 
@@ -41,6 +44,7 @@ def _report(dfs, spec_for_period, req, graph_spec) -> dict:
     r = data_report(dfs, spec_for_period)
     a = al.resolve_alignment(vi.settings_of(graph_spec))
     r["pipeline"] = "v2"
+    r["content_hash"] = content_hash(dfs, spec_for_period.get("start"))  # 價格、成交資料有任何改變都會不同（框架雜湊只涵蓋時間與狀態）
     r["history_requirements"] = req
     r["alignment"] = {**{k: v for k, v in a.items() if k != "delays"}, "delays": al.delay_report(a, dfs.keys())}
     r["available_time"] = {"source": "bar_end_ts", "delays": r["alignment"]["delays"],
@@ -55,6 +59,7 @@ async def run_train_job(job_id: str, graph_spec: dict, phase) -> None:
     from training.engine_v2 import run_train_v2
     from training.preview_store import save_preview_sample
     from training.progress import write_progress
+    from training.forecast_spec import attach, build
     from training.v2_records import prediction_rows
     from training.worker import _summarize
 
@@ -104,6 +109,10 @@ async def run_train_job(job_id: str, graph_spec: dict, phase) -> None:
         r["n_prediction_records"] = n_records if nid in extras["records"] else 0
         if nid in n_oof:
             r["n_upstream_oof_records"] = n_oof[nid]
+        if nid in extras["records"]:
+            attach(r, build(extras["ctx"], nid, entry=extras["records"][nid], job_id=job_id, data_report=report,
+                            weights={"best": results[nid].get("weights"), "last": results[nid].get("weights_last")},
+                            model_config=results[nid]["model_config"]))
     report["warnings"] = (report.get("warnings") or []) + extras["warnings"]
     await job_store.save_data_report(job_id, report)
     await job_store.mark_done(job_id, summary)
@@ -158,6 +167,8 @@ async def _infer_v2(job_id: str, spec: dict, phase) -> None:
     from training import experiment_store as es
     from training.engine_v2 import run_infer_v2
     from training.evaluation_records import node_context
+    from training.forecast_scores import add_to_evaluations
+    from training.forecast_spec import attach, build
     from training.inference_store import open_prediction_writer
     from training.registry import architectures
     from training.v2_records import evaluate_entry, holdout_evaluations, prediction_rows
@@ -221,12 +232,18 @@ async def _infer_v2(job_id: str, spec: dict, phase) -> None:
         specs = architectures.metric_specs(node["key"], node, label_node, task_type)
         evals = holdout_evaluations(tn, raw, specs=specs, phase=3, period={"start": spec["start"], "end": spec["end"]},
                                     stats_out=st)
+        spec_ = build(out["ctx"], tn, entry=entry, job_id=job_id, data_report=report, model_config=art["model_config"],
+                      weights={"best": art["weights"], "last": art.get("weights_last")},
+                      source={"job_id": tj, "node_id": tn})
+        if spec_ is not None:
+            add_to_evaluations(evals, None, spec_["scores"])
         for w in raw:
             await es.write_evaluation(job_id, tn, 3, "holdout", w, [e for e in evals if e["point"]["kind"] == w], st)
         await es.write_holdout_usage("evaluation", job_id=job_id, parent_job_id=tj, experiment_id=meta.get("experiment_id"),
                                      arm_id=meta.get("arm_id"), start=spec["start"], end=spec["end"],
                                      detail={"weights": list(raw), "n_included": st["n_included"]})
         summary.update({"evaluations": evals, "metric_specs": specs, "holdout": st, "n_prediction_records": n})
+        attach(summary, spec_)
     report["warnings"] = (report.get("warnings") or []) + out["warnings"]
     await job_store.save_data_report(job_id, report)
     await job_store.mark_done(job_id, {tn: summary})

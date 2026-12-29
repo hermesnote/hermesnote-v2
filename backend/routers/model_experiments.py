@@ -6,6 +6,7 @@ holdout 使用紀錄、串接核對、暖機建議，以及 v2 的元件登記�
 mode=v2 的圖，並帶 frame_ref 指向實驗的樣本框架（第一次執行時由 worker 產生並保存，之後核對雜湊）。
 """
 
+import json
 from datetime import date, datetime, timezone
 
 import numpy as np
@@ -24,7 +25,8 @@ from training.provenance import PIPELINE_VERSION, period_warnings
 router = APIRouter(prefix="/api/model", tags=["model_experiments"])
 
 LABEL_ID = "label"
-SHARED_KEYS = ("split_seed", "val_ratio", "alignment", "warmup", "exclusion_warn_ratio", "cascade")
+SHARED_KEYS = ("split_seed", "val_ratio", "alignment", "warmup", "exclusion_warn_ratio", "cascade",
+               "clock", "validation_start", "scoring")  # 後三項：TX-V2-20261230（不給＝舊行為）
 MUTABLE_KEYS = ("alignment", "gates", "exclusion_warn_ratio", "warmup", "cascade")
 
 
@@ -357,6 +359,49 @@ def _paired(a: list, b: list, task_type: str) -> dict:
     return out
 
 
+def _clock_compare(ja: dict, jb: dict, ra: list, rb: list, weights: str) -> dict | None:
+    """時鐘期距任務：共同起點上的原始單位分數。期距、目標、單位、取價方式不同就拒絕；
+    資料內容是否相同、真值不同的筆數列在 same_data_content、truth_mismatch。"""
+    from training import forecast_scores as fs
+
+    def spec(j):
+        return next((r["forecast_spec"] for r in (j.get("result") or {}).values()
+                     if isinstance(r, dict) and r.get("forecast_spec")), None)
+
+    a, b = spec(ja), spec(jb)
+    if a is None or b is None:
+        return None
+    for k in ("horizon", "horizon_unit", "price_mode"):
+        if a.get(k) != b.get(k):
+            _bad(f"兩個任務的 {k} 不同（{a.get(k)} vs {b.get(k)}），拒絕比較")
+    ta, tb = a["target"], b["target"]
+    if (ta["outcome"], ta["unit"]) != (tb["outcome"], tb["unit"]):
+        _bad("兩個任務的目標或單位不同，拒絕比較")
+    # 兩組往前載入的暖機長度可以不同，所以比「期間內」的內容雜湊
+    same_data = (a.get("data") or {}).get("period_sha256") == (b.get("data") or {}).get("period_sha256")
+    ma, mb = {r["sample_ts"]: r for r in ra}, {r["sample_ts"]: r for r in rb}
+    common = sorted(set(ma) & set(mb))
+    out = {"kind": ta["kind"], "horizon": a["horizon"], "horizon_unit": a["horizon_unit"], "price_mode": a["price_mode"],
+           "unit": ta["unit"], "n_a": len(ra), "n_b": len(rb), "n_common": len(common), "same_data_content": same_data,
+           "note": "重疊期距的逐分鐘分數不是獨立樣本，上面的 McNemar／配對 t 不能直接當成顯著性結論"}
+    if not common or ta["kind"] is None:
+        return out
+    ya = np.array([ma[t]["y_true"] for t in common], dtype=float)
+    yb = np.array([mb[t]["y_true"] for t in common], dtype=float)
+    for side, s, m, y in (("a", a, ma, ya), ("b", b, mb, yb)):
+        if ta["kind"] == "variance":
+            out[side] = fs.score_forecasts("variance", y, f=[m[t]["y_pred"] for t in common],
+                                           floor=(s.get("scoring") or {}).get("variance_floor"))
+        elif s.get("event") and all(m[t]["proba"] is not None for t in common):
+            pr = [json.loads(m[t]["proba"]) if isinstance(m[t]["proba"], str) else m[t]["proba"] for t in common]
+            out[side] = fs.score_forecasts("direction", fs.event_truth(s["event"], y),
+                                           prob_up=[float(p[s["event"]["index"]]) for p in pr])
+    ea = fs.event_truth(a["event"], ya) if a.get("event") else ya
+    eb = fs.event_truth(b["event"], yb) if b.get("event") else yb
+    out["truth_mismatch"] = int((ea != eb).sum())
+    return out
+
+
 @router.get("/experiments/{exp_id}/compare")
 async def compare(exp_id: str, job_a: str, job_b: str, weights: str = "best"):
     """兩個任務（同一實驗、同一 Phase）在共同時間點上的配對比較。框架雜湊、流程版本、對齊設定不同時拒絕。"""
@@ -389,6 +434,9 @@ async def compare(exp_id: str, job_a: str, job_b: str, weights: str = "best"):
 
     task_type = LABELING_RULE_TASK_TYPE.get(exp["settings"]["label"].get("labeling_rule", "fixed_threshold"))
     res = _paired(ra, rb, task_type)
+    clock_cmp = _clock_compare(ja, jb, ra, rb, weights)
+    if clock_cmp is not None:
+        res["forecast"] = clock_cmp
     if dataset == "holdout":
         await es.write_holdout_usage("comparison", experiment_id=exp_id, job_id=job_a, parent_job_id=job_b,
                                      detail={"weights": weights, "n_common": res["n_common"]})
@@ -400,6 +448,61 @@ async def compare(exp_id: str, job_a: str, job_b: str, weights: str = "best"):
 async def job_records(job_id: str, node_id: str | None = None, dataset: str | None = None, weights: str | None = None,
                       cursor: int | None = None, limit: int = 1000):
     return await es.list_records(job_id, node_id, dataset, weights, cursor, min(limit, 5000))
+
+
+async def _clock_job(job_id: str) -> tuple[str, dict]:
+    """時鐘期距任務的（最終節點 id, forecast_spec）；不是就 400。"""
+    job = await job_store.get_job(job_id)
+    if job is None:
+        _bad("找不到這個任務", 404)
+    for nid, r in (job.get("result") or {}).items():
+        if isinstance(r, dict) and r.get("forecast_spec"):
+            return nid, r["forecast_spec"]
+    _bad("這個任務沒有時鐘期距的預報（Label 的 params.horizon_unit 需為 \"minutes\"，且任務已完成）")
+
+
+@router.get("/jobs/{job_id}/forecasts")
+async def job_forecasts(job_id: str, dataset: str | None = None, weights: str = "best", cursor: int | None = None,
+                        limit: int = 1000):
+    """時鐘期距任務的逐筆預報：契約、t、T、發報與答案可用時間、預報、真值、分數、旗標與原因、預報版本、資料雜湊。
+    spec＝整份任務相同的設定與結算核對；下一頁把 next_cursor 帶回 cursor。"""
+    if weights not in ("best", "last"):
+        _bad("weights 必須是 best 或 last")
+    from training.forecast_spec import expand_record
+
+    nid, spec = await _clock_job(job_id)
+    recs = await es.list_records(job_id, nid, dataset, weights, cursor, max(1, min(limit, 5000)))
+    return {"job_id": job_id, "node_id": nid, "spec": spec, "rows": [expand_record(r, spec) for r in recs],
+            "next_cursor": recs[-1]["id"] if len(recs) >= max(1, min(limit, 5000)) else None}
+
+
+@router.get("/jobs/{job_id}/replay")
+async def job_replay(job_id: str, mode: str = "none", dataset: str | None = None, weights: str = "best",
+                     update_delay_sec: float = 0, multiplier_floor: float = 1e-6, offset: int = 0, limit: int = 1000):
+    """離線重播（唯讀、不寫回）：mode=none 完全不更新；mode=multiplier 只校正一個倍率（見 training/replay.py）。
+    只適用變異數（realized_variance）的正值預報。"""
+    from training import replay as rp
+
+    if weights not in ("best", "last"):
+        _bad("weights 必須是 best 或 last")
+    nid, spec = await _clock_job(job_id)
+    if (spec.get("target") or {}).get("kind") != "variance":
+        _bad("重播只適用變異數預報（outcome=realized_variance）")
+    recs, cur = [], None
+    while True:
+        page = await es.list_records(job_id, nid, dataset, weights, cur, 20000)
+        recs += page
+        if len(page) < 20000:
+            break
+        cur = page[-1]["id"]
+    try:
+        out = rp.replay(rp.events_from_records(recs, spec), mode, update_delay_sec=update_delay_sec,
+                        multiplier_floor=multiplier_floor)
+    except ValueError as e:
+        _bad(str(e))
+    rows = out.pop("rows")
+    offset, limit = max(0, offset), max(1, min(limit, 5000))
+    return {"job_id": job_id, "node_id": nid, **out, "n_rows": len(rows), "rows": rows[offset:offset + limit]}
 
 
 @router.get("/jobs/{job_id}/evaluations")
@@ -481,15 +584,20 @@ def registry_v2():
     """v2 圖可用的元件：記憶類型、轉換、編碼器、正規化、上游策略、對齊預設與彙總方式、排除原因代碼。"""
     from training import alignment as al
     from training import cascade as cc
+    from training import clock
     from training import frame as fr
     from training import v2_inputs as vi
     from training.registry import transforms as tr
+    from training.registry.clock_features import KEYS
     from training.registry import warmup as wu
 
     return {"pipeline_version": PIPELINE_VERSION, "memory_types": wu.MEMORY_TYPES, "transforms": tr.list_available(),
             "encoders": vi.ENCODERS, "default_encoder": vi.DEFAULT_ENCODER, "normalizations": vi.NORMALIZATIONS,
             "upstream_policies": cc.POLICIES, "upstream_finals": cc.FINALS, "default_upstream_policy": cc.DEFAULT_POLICY,
             "alignment_defaults": al.DEFAULT_ALIGNMENT, "aggregations": list(al.AGGREGATIONS),
+            "clock": {"spec": clock.SPEC_REF, "rules_version": clock.RULES_VERSION, "schedule": clock.SCHEDULE,
+                      "horizon_units": list(clock.HORIZON_UNITS), "price_modes": list(clock.PRICE_MODES),
+                      "outcomes": list(clock.OUTCOMES), "features": list(KEYS), "unknown_gap": list(clock.UNKNOWN_GAP)},
             "exclusion_reasons": fr.REASONS, "warmup_epsilon": {"default": wu.DEFAULT_EPSILON, "range": wu.EPSILON_RANGE}}
 
 

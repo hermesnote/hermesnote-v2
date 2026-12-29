@@ -77,6 +77,14 @@ def future_price(df, params: dict) -> tuple[np.ndarray, int]:
     return future, n - horizon
 
 
+@register("realized_variance", unit="bp2", signed=False, v2_only=True)
+def realized_variance(df, params: dict) -> tuple[np.ndarray, int]:
+    """區間實現變異數（bp²）：Σ_{j=1..H} (10000×ln(P_j/P_{j−1}))²，H 個單分鐘報酬、需要 H＋1 個分鐘價；0 是有效答案。
+    只能用時鐘期距（params: horizon＝分鐘、horizon_unit="minutes"、price_mode＝raw／carry、origin），
+    計算在 training/clock.py；labeling_rule 用 identity。"""
+    raise ValueError("realized_variance 需要 params.horizon_unit=\"minutes\"（見 training/clock.py）")
+
+
 # ── 2026-11-21：首次越界、區間最高／最低 ─────────────────────────────────────
 def _horizon(params: dict) -> int:
     return int(params.get("horizon", 1))

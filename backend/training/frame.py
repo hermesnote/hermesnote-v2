@@ -17,6 +17,8 @@ import json
 import numpy as np
 import pandas as pd
 
+from training import clock
+
 REASONS = {
     "label_unavailable": "答案需要的未來 K 棒超出期間（期間尾端），不產生樣本",
     "label_unmatured": "答案尚未成熟（測試期間尾端）：照常預測與保存，但不納入評估",
@@ -32,6 +34,7 @@ REASONS = {
     "missing_availability": "對不到可用時間（缺 bar_end_ts）",
     "upstream_unavailable": "上游模型在這個時間點沒有樣本外預測（例如前進式第一段、上游輸入不足）",
     "upstream_purged": "上游預測所用模型的訓練區間與這筆樣本重疊（清除規則排除）",
+    **clock.REASONS,  # 時鐘期距與盤內特徵（TX-V2-20261230）
 }
 INCLUDED = ("train", "val", "holdout")
 
@@ -80,8 +83,13 @@ def split_definition(phase: int | None, split_strategy: str, val_ratio: float, s
 
 
 def build_frame(dec, y: np.ndarray, horizon: int, start, end, *, phase: int | None, split_strategy: str,
-                val_ratio: float, split_seed: int, definition_extra: dict | None = None, label_reasons=None) -> Frame:
-    """dec：決策時間框架的 TfData（已含往前載入的暖機資料）；y：dec 每一列的學習目標（尾端 NaN）。"""
+                val_ratio: float, split_seed: int, definition_extra: dict | None = None, label_reasons=None,
+                target=None, validation_start=None) -> Frame:
+    """dec：決策時間框架的 TfData（已含往前載入的暖機資料）；y：dec 每一列的學習目標（尾端 NaN）。
+    target：時鐘期距的 clock.ClockLabel（None＝照舊往後數 horizon 根）。發報前就知道不成立的起點是 excluded，
+      不預報；事後才無法評分的，holdout 照常預報、只是不納入評估。
+    validation_start：指定驗證開始時刻 V（只用於 chronological）。訓練的起點、目標終點、答案可用時間都要早於 V，
+      驗證起點從 V 起；None＝照舊取最後 val_ratio。"""
     if split_strategy not in ("random", "chronological", "holdout"):
         raise ValueError(f"split_strategy 必須是 random／chronological／holdout，收到 {split_strategy!r}")
     start, end = pd.Timestamp(start), pd.Timestamp(end)
@@ -93,6 +101,10 @@ def build_frame(dec, y: np.ndarray, horizon: int, start, end, *, phase: int | No
     tg = np.where(has_tgt, tgt, 0)
     target_ts = np.where(has_tgt, idx[tg], np.datetime64("NaT"))
     target_avail = np.where(has_tgt, dec.available[tg], np.datetime64("NaT"))
+    target_end = np.where(has_tgt, dec.end[tg], np.datetime64("NaT"))
+    if target is not None:
+        has_tgt = target.eligible[rows]
+        target_ts, target_avail, target_end = target.target_ts[rows], target.target_avail[rows], target.target_end[rows]
     y_pts = np.asarray(y, dtype=float)[rows] if n else np.zeros(0)
     labeled = ~np.isnan(y_pts) & has_tgt
     status = np.full(n, "excluded", dtype=object)
@@ -100,6 +112,8 @@ def build_frame(dec, y: np.ndarray, horizon: int, start, end, *, phase: int | No
 
     if split_strategy == "holdout":
         status[:] = "holdout"
+        if target is not None:
+            status[~has_tgt] = "excluded"
         reason[~labeled] = "label_unmatured"
     else:
         reason[~labeled] = "label_unavailable"
@@ -111,6 +125,15 @@ def build_frame(dec, y: np.ndarray, horizon: int, start, end, *, phase: int | No
             train_pos = elig[perm[val_size:]]
             status[val_pos] = "val"
             status[train_pos] = "train"
+        elif validation_start is not None:
+            V = np.datetime64(pd.Timestamp(validation_start), "ns")
+            t_end = dec.end[rows]
+            status[labeled & (t_end >= V)] = "val"
+            before = labeled & (t_end < V)
+            with np.errstate(invalid="ignore"):
+                ok = before & (target_end < V) & (target_avail < V)
+            status[ok] = "train"
+            reason[before & ~ok] = "boundary"
         else:
             val_pos = elig[len(elig) - val_size:]
             cand = elig[:len(elig) - val_size]
@@ -132,6 +155,8 @@ def build_frame(dec, y: np.ndarray, horizon: int, start, end, *, phase: int | No
     definition = {
         "decision_timeframe": dec.tf, "start": str(start.date()), "end": str(end.date()), "horizon": int(horizon),
         **split_definition(phase, "holdout" if split_strategy == "holdout" else split_strategy, val_ratio, split_seed),
+        **({"validation_start": str(pd.Timestamp(validation_start))}
+           if validation_start is not None and split_strategy == "chronological" else {}),
         **(definition_extra or {}),
     }
     return Frame(definition, idx[rows], dec.available[rows], target_ts, target_avail, status, reason,
@@ -139,7 +164,7 @@ def build_frame(dec, y: np.ndarray, horizon: int, start, end, *, phase: int | No
 
 
 def derive_frame(base: Frame, dec, y: np.ndarray, horizon: int, start, end, *, definition_extra: dict | None = None,
-                 label_reasons=None) -> Frame:
+                 label_reasons=None, target=None, validation_start=None) -> Frame:
     """上游模型（決策時間框架或答案定義跟下游不同）用的框架：時間點是上游自己的 K 棒，狀態依時間對到下游框架
     ——第一個決策時刻 ≥ 上游決策時刻的下游時間點是什麼狀態，上游就是什麼狀態；時序切分另外排除答案 K 棒跨進
     驗證起點的上游訓練點。這樣上游的訓練點永遠落在下游的訓練範圍，驗證集與 holdout 不會進上游訓練。"""
@@ -147,7 +172,8 @@ def derive_frame(base: Frame, dec, y: np.ndarray, horizon: int, start, end, *, d
     own = build_frame(dec, y, horizon, start, end, phase=base.definition.get("phase"),
                       split_strategy="holdout" if strategy == "holdout" else "chronological",
                       val_ratio=base.definition.get("val_ratio", 0.2), split_seed=0,
-                      definition_extra=definition_extra, label_reasons=label_reasons)
+                      definition_extra=definition_extra, label_reasons=label_reasons, target=target,
+                      validation_start=validation_start if strategy == "chronological" else None)
     status = np.full(len(own), "excluded", dtype=object)
     reason = np.array(own.reason, dtype=object)
     j = np.searchsorted(base.tau, own.tau, side="left")
@@ -156,7 +182,7 @@ def derive_frame(base: Frame, dec, y: np.ndarray, horizon: int, start, end, *, d
     mapped = np.where(inside, base.status[jj], "excluded")
     labeled = reason == None  # noqa: E711
     if strategy == "holdout":
-        status[:] = np.where(inside, "holdout", "excluded")
+        status[:] = np.where(inside if target is None else inside & (own.status == "holdout"), "holdout", "excluded")
         reason[~inside] = "outside_frame"
     else:
         ok = labeled & inside & np.isin(mapped, INCLUDED)
