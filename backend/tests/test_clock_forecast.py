@@ -534,6 +534,16 @@ class RepresentationTests(unittest.TestCase):
                     rep.refit_linear(R, fit_start="2024-01-10", fit_end="2024-01-16", eval_start="2024-01-16", loss=how)
 
 
+    def test_extract_works_in_a_fresh_process(self):
+        import subprocess
+
+        code = ("from training import representation as r\n"
+                "try:\n    r.extract({'architecture_key': 'xgboost'}, [])\n"
+                "except ValueError as e:\n    print('ok')\n")
+        p = subprocess.run([sys.executable, "-c", code], cwd=BACKEND_DIR, capture_output=True, text=True)
+        self.assertEqual(p.stdout.strip(), "ok", p.stderr[-500:])
+
+
 class ValidationTests(unittest.TestCase):
     def bad(self, g, text):
         with self.assertRaises(GraphValidationError) as cm:

@@ -62,6 +62,7 @@ def extract(art: dict, X, *, which: str = "best") -> dict:
 
     import torch
 
+    from training.registry import architectures  # noqa: F401 — 要先載入登記表，直接先匯入 lstm 會循環匯入
     from training.registry import lstm
 
     if art["architecture_key"] != lstm.KEY:
